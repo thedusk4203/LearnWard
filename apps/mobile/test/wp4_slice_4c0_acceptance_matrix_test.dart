@@ -401,6 +401,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              appClockProvider.overrideWithValue(() => nowUtc),
               appConfigProvider.overrideWithValue(
                 const AppConfig(
                   environment: AppEnvironment.production,
