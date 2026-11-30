@@ -65,6 +65,39 @@ final class _HookableLocalDraftStore implements LocalDraftStore {
       inner.listLocalDrafts(childId);
 
   @override
+  bool get isEvidenceGcWriterFenceReady => inner.isEvidenceGcWriterFenceReady;
+
+  @override
+  Future<List<LocalAssessmentDraft>> listLocalDraftsForFamily({
+    required String familyId,
+  }) => inner.listLocalDraftsForFamily(familyId: familyId);
+
+  @override
+  Future<DraftAbandonmentOutcome> abandonDraftAtomicallyWithGc({
+    required String localDraftId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required LocalAssessmentDraft expectedDraft,
+    required DraftAbandonmentReason reason,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) => inner.abandonDraftAtomicallyWithGc(
+    localDraftId: localDraftId,
+    verifiedFamilyId: verifiedFamilyId,
+    authenticatedActorId: authenticatedActorId,
+    expectedDraft: expectedDraft,
+    reason: reason,
+    commitFenceEpoch: commitFenceEpoch,
+    now: now,
+    preCommitGuard: preCommitGuard,
+    onBeforePreCommitGuard: onBeforePreCommitGuard,
+    onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
+  );
+
+  @override
   Future<void> deleteLocalDraft(String localDraftId) =>
       inner.deleteLocalDraft(localDraftId);
 

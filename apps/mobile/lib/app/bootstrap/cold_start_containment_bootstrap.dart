@@ -810,7 +810,8 @@ ColdStartContainmentState resolveColdStartContainmentState({
 /// Authoritative session lifecycle coordinator owning [_ContainmentArbiter],
 /// synchronous containment fences, fail-closed auth invalidation, Exit Path A/B
 /// containment exits, mismatched-actor pause sweeps, and family/PIN operations (`WP3`).
-class SessionLifecycleController extends Notifier<ColdStartContainmentState> {
+class SessionLifecycleController extends Notifier<ColdStartContainmentState>
+    implements ManualRecoveryArbiterPort {
   static const String containmentRecoveryLockV1Key =
       'containment_recovery_lock_v1';
 
@@ -835,6 +836,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState> {
 
   int _containmentEpoch = 0;
   int _sessionScopeEpoch = 0;
+  int _exportCacheEpoch = 0;
   int _sessionGenerationOrdinal = 0;
   bool _isFailClosedMasked = false;
   bool _rehydratePending = false;
@@ -855,6 +857,10 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState> {
 
   /// Exposed UI isolation epoch incremented on actor/family/containment transitions.
   int get sessionScopeEpoch => _sessionScopeEpoch;
+
+  /// Exposed export-cache epoch incremented synchronously on every scope clear,
+  /// sign-out, actor switch, family switch, or Child Mode entry (`C1-I09`).
+  int get exportCacheEpoch => _exportCacheEpoch;
 
   /// Whether synchronous fail-closed mask is currently engaged.
   bool get isFailClosedMasked => _isFailClosedMasked;
@@ -1477,6 +1483,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState> {
     _lastVerifiedSessionGeneration = capturedGeneration;
     _preferredFamilyOverride = outcome.verifiedFamily;
     _sessionScopeEpoch++;
+    _exportCacheEpoch++;
 
     ref
         .read(activeFamilyProvider.notifier)
@@ -2769,6 +2776,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState> {
       _containmentEpoch++;
       _preferredFamilyOverride = targetFamily;
       _sessionScopeEpoch++;
+      _exportCacheEpoch++;
       ref.read(activeFamilyProvider.notifier).selectFamily(targetFamily);
       state = state.copyWith(
         verifiedFamily: targetFamily,
@@ -3735,8 +3743,554 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState> {
 
   void _clearInMemoryProtectedState() {
     _restoredFromPersistedBootstrap = false;
+    _exportCacheEpoch++;
     ref.read(activeFamilyProvider.notifier).selectFamily(null);
     ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+  }
+
+  // ---------------------------------------------------------------------------
+  // PHASE 6 SLICE 4C-1 WP1: PRODUCTION ManualRecoveryArbiterPort (`C1-I04`,
+  // `C1-I12`, `C1-I19`, `R44-02`, `R44-03`, `R44-05`)
+  // ---------------------------------------------------------------------------
+
+  bool _isManualAbandonmentFenceValid({
+    required int capturedEpoch,
+    required int capturedScopeEpoch,
+    required String capturedGeneration,
+    required String capturedActorId,
+    required String capturedFamilyId,
+  }) {
+    if (!_isFenceStillValid(
+      capturedEpoch: capturedEpoch,
+      capturedGeneration: capturedGeneration,
+      capturedActorId: capturedActorId,
+    )) {
+      return false;
+    }
+    if (_sessionScopeEpoch != capturedScopeEpoch) {
+      return false;
+    }
+    if (state.status != ColdStartContainmentStatus.verifiedParentMode) {
+      return false;
+    }
+    final activeFamily = state.verifiedFamily;
+    if (activeFamily == null || activeFamily.id.value != capturedFamilyId) {
+      return false;
+    }
+    return true;
+  }
+
+  @override
+  ExportScopeToken? captureVerifiedExportScope() {
+    if (!ref.mounted ||
+        _isFailClosedMasked ||
+        state.status != ColdStartContainmentStatus.verifiedParentMode) {
+      return null;
+    }
+    final actor = state.actorContext;
+    final family = state.verifiedFamily;
+    if (actor == null || family == null) {
+      return null;
+    }
+    final liveGen = ref.read(authSessionPortProvider).currentSessionGeneration;
+    if (liveGen == null || liveGen != actor.sessionGeneration) {
+      return null;
+    }
+    return ExportScopeToken(
+      actorUserId: actor.userId,
+      sessionGeneration: actor.sessionGeneration,
+      verifiedFamilyId: family.id.value,
+      containmentEpoch: _containmentEpoch,
+      sessionScopeEpoch: _sessionScopeEpoch,
+      exportCacheEpoch: _exportCacheEpoch,
+      capturedAtUtc: ref.read(appClockProvider)().toUtc(),
+    );
+  }
+
+  @override
+  bool isExportScopeStillValid(ExportScopeToken token) {
+    if (!_isManualAbandonmentFenceValid(
+      capturedEpoch: token.containmentEpoch,
+      capturedScopeEpoch: token.sessionScopeEpoch,
+      capturedGeneration: token.sessionGeneration,
+      capturedActorId: token.actorUserId,
+      capturedFamilyId: token.verifiedFamilyId,
+    )) {
+      return false;
+    }
+    return _exportCacheEpoch == token.exportCacheEpoch;
+  }
+
+  Future<
+    ({
+      ManualAbandonmentStatus? blockedStatus,
+      String? blockedReason,
+      ValidatedActorContext? verifiedActor,
+      int capturedEpoch,
+      int capturedScopeEpoch,
+      String capturedFamilyId,
+    })
+  >
+  _verifyFreshOnlineAdultForAbandonment({
+    required String targetFamilyId,
+  }) async {
+    final trimmedFamilyId = targetFamilyId.trim();
+    if (!ref.mounted ||
+        _isFailClosedMasked ||
+        state.status != ColdStartContainmentStatus.verifiedParentMode ||
+        state.actorContext == null ||
+        state.verifiedFamily == null) {
+      return (
+        blockedStatus: ManualAbandonmentStatus.blockedNotVerifiedParentMode,
+        blockedReason:
+            'Manual abandonment requires positively verified Parent Mode.',
+        verifiedActor: null,
+        capturedEpoch: _containmentEpoch,
+        capturedScopeEpoch: _sessionScopeEpoch,
+        capturedFamilyId: '',
+      );
+    }
+
+    final currentFamilyId = state.verifiedFamily!.id.value;
+    if (trimmedFamilyId.isEmpty || currentFamilyId != trimmedFamilyId) {
+      return (
+        blockedStatus: ManualAbandonmentStatus.blockedFamilyMismatch,
+        blockedReason:
+            'Target record does not belong to the active verified family.',
+        verifiedActor: null,
+        capturedEpoch: _containmentEpoch,
+        capturedScopeEpoch: _sessionScopeEpoch,
+        capturedFamilyId: currentFamilyId,
+      );
+    }
+
+    final capturedEpoch = _containmentEpoch;
+    final capturedScopeEpoch = _sessionScopeEpoch;
+    final expectedActor = state.actorContext!;
+
+    final authPort = ref.read(authSessionPortProvider);
+    final liveActor = await authPort.validateForMutation();
+    if (!ref.mounted) {
+      return (
+        blockedStatus: ManualAbandonmentStatus.abortedBarrier1,
+        blockedReason: 'Controller disposed during session validation.',
+        verifiedActor: null,
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedFamilyId: currentFamilyId,
+      );
+    }
+    final nowUtc = ref.read(appClockProvider)().toUtc();
+    if (liveActor == null ||
+        !liveActor.isValidAt(nowUtc) ||
+        liveActor.isAnonymous ||
+        liveActor.userId != expectedActor.userId ||
+        liveActor.sessionGeneration != expectedActor.sessionGeneration ||
+        !_isManualAbandonmentFenceValid(
+          capturedEpoch: capturedEpoch,
+          capturedScopeEpoch: capturedScopeEpoch,
+          capturedGeneration: expectedActor.sessionGeneration,
+          capturedActorId: expectedActor.userId,
+          capturedFamilyId: currentFamilyId,
+        )) {
+      return (
+        blockedStatus: ManualAbandonmentStatus.blockedNotVerifiedParentMode,
+        blockedReason: 'Session expired, rotated, or switched before abandonment authorization.',
+        verifiedActor: null,
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedFamilyId: currentFamilyId,
+      );
+    }
+
+    final verifier = ref.read(containmentAuthorizationVerifierProvider);
+    final outcome = await verifier.verifySession(
+      context: liveActor,
+      preferredFamilyId: FamilyId(currentFamilyId),
+    );
+    if (!ref.mounted) {
+      return (
+        blockedStatus: ManualAbandonmentStatus.abortedBarrier1,
+        blockedReason: 'Controller disposed during online authorization check.',
+        verifiedActor: null,
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedFamilyId: currentFamilyId,
+      );
+    }
+
+    switch (outcome) {
+      case AuthorizedActiveAdult(:final verifiedFamilies):
+      case AuthorizedAdultChildUnavailable(:final verifiedFamilies):
+        final hasTargetFamily = verifiedFamilies.any(
+          (f) => f.id.value == currentFamilyId,
+        );
+        if (!hasTargetFamily) {
+          return (
+            blockedStatus: ManualAbandonmentStatus.blockedFamilyMismatch,
+            blockedReason: 'Fresh online verification does not confirm active adult membership for this family.',
+            verifiedActor: null,
+            capturedEpoch: capturedEpoch,
+            capturedScopeEpoch: capturedScopeEpoch,
+            capturedFamilyId: currentFamilyId,
+          );
+        }
+      case ConfirmedAdultMembershipRevoked(:final reason):
+        unawaited(rehydrate());
+        return (
+          blockedStatus: ManualAbandonmentStatus.blockedMembershipRevoked,
+          blockedReason: reason,
+          verifiedActor: null,
+          capturedEpoch: capturedEpoch,
+          capturedScopeEpoch: capturedScopeEpoch,
+          capturedFamilyId: currentFamilyId,
+        );
+      case SessionAuthorizationUnverified(:final reason):
+        return (
+          blockedStatus: ManualAbandonmentStatus.blockedOfflineOrUnverified,
+          blockedReason: reason,
+          verifiedActor: null,
+          capturedEpoch: capturedEpoch,
+          capturedScopeEpoch: capturedScopeEpoch,
+          capturedFamilyId: currentFamilyId,
+        );
+      case AuthorizedPairedChild():
+      case ConfirmedPairedChildGrantRevoked():
+      case PairedChildUnverified():
+      case NoActiveFamilyMembershipObserved():
+        return (
+          blockedStatus: ManualAbandonmentStatus.blockedNotVerifiedParentMode,
+          blockedReason: 'Fresh online verification did not confirm active adult authority.',
+          verifiedActor: null,
+          capturedEpoch: capturedEpoch,
+          capturedScopeEpoch: capturedScopeEpoch,
+          capturedFamilyId: currentFamilyId,
+        );
+    }
+
+    if (!_isManualAbandonmentFenceValid(
+      capturedEpoch: capturedEpoch,
+      capturedScopeEpoch: capturedScopeEpoch,
+      capturedGeneration: liveActor.sessionGeneration,
+      capturedActorId: liveActor.userId,
+      capturedFamilyId: currentFamilyId,
+    )) {
+      return (
+        blockedStatus: ManualAbandonmentStatus.abortedBarrier1,
+        blockedReason: 'Session or family scope changed while online verification completed.',
+        verifiedActor: null,
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedFamilyId: currentFamilyId,
+      );
+    }
+
+    return (
+      blockedStatus: null,
+      blockedReason: null,
+      verifiedActor: liveActor,
+      capturedEpoch: capturedEpoch,
+      capturedScopeEpoch: capturedScopeEpoch,
+      capturedFamilyId: currentFamilyId,
+    );
+  }
+
+  static ManualAbandonmentStatus _mapAbandonmentStatus(
+    AbandonmentStatus status,
+  ) {
+    return switch (status) {
+      AbandonmentStatus.abandoned => ManualAbandonmentStatus.completed,
+      AbandonmentStatus.notFound => ManualAbandonmentStatus.notFound,
+      AbandonmentStatus.blockedFamilyMismatch =>
+        ManualAbandonmentStatus.blockedFamilyMismatch,
+      AbandonmentStatus.blockedActorMismatch =>
+        ManualAbandonmentStatus.blockedActorMismatch,
+      AbandonmentStatus.blockedIneligibleState =>
+        ManualAbandonmentStatus.blockedIneligibleState,
+      AbandonmentStatus.concurrencyConflict =>
+        ManualAbandonmentStatus.concurrencyConflict,
+      AbandonmentStatus.abortedPreCommitGuard =>
+        ManualAbandonmentStatus.abortedBarrier1,
+    };
+  }
+
+  @override
+  Future<ManualAbandonmentResult> submitManualDraftAbandonment({
+    required String localDraftId,
+    required String targetFamilyId,
+    required LocalAssessmentDraft expectedDraft,
+    required DraftAbandonmentReason reason,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) async {
+    final precheck = await _verifyFreshOnlineAdultForAbandonment(
+      targetFamilyId: targetFamilyId,
+    );
+    if (precheck.blockedStatus != null || precheck.verifiedActor == null) {
+      return ManualAbandonmentResult(
+        status:
+            precheck.blockedStatus ??
+            ManualAbandonmentStatus.blockedNotVerifiedParentMode,
+        reason: precheck.blockedReason,
+      );
+    }
+
+    final actor = precheck.verifiedActor!;
+    final capturedEpoch = precheck.capturedEpoch;
+    final capturedScopeEpoch = precheck.capturedScopeEpoch;
+    final verifiedFamilyId = precheck.capturedFamilyId;
+
+    return _arbiter.run(() async {
+      if (!_isManualAbandonmentFenceValid(
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedGeneration: actor.sessionGeneration,
+        capturedActorId: actor.userId,
+        capturedFamilyId: verifiedFamilyId,
+      )) {
+        return const ManualAbandonmentResult(
+          status: ManualAbandonmentStatus.abortedBarrier1,
+          reason: 'Scope changed while waiting for production arbiter.',
+        );
+      }
+
+      final draftStore = ref.read(localDraftStoreProvider);
+      final metadataStore = ref.read(localMetadataStoreProvider);
+      final evidenceFileStore = ref.read(localEvidenceFileStoreProvider);
+      final nowUtc = ref.read(appClockProvider)().toUtc();
+
+      final outcome = await draftStore.abandonDraftAtomicallyWithGc(
+        localDraftId: localDraftId,
+        verifiedFamilyId: verifiedFamilyId,
+        authenticatedActorId: actor.userId,
+        expectedDraft: expectedDraft,
+        reason: reason,
+        commitFenceEpoch: capturedEpoch,
+        now: nowUtc,
+        preCommitGuard: () => _isManualAbandonmentFenceValid(
+          capturedEpoch: capturedEpoch,
+          capturedScopeEpoch: capturedScopeEpoch,
+          capturedGeneration: actor.sessionGeneration,
+          capturedActorId: actor.userId,
+          capturedFamilyId: verifiedFamilyId,
+        ),
+        onBeforePreCommitGuard: onBeforePreCommitGuard,
+        onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
+      );
+
+      if (!outcome.isAbandoned) {
+        return ManualAbandonmentResult(
+          status: _mapAbandonmentStatus(outcome.status),
+          draftOutcome: outcome,
+          reason: outcome.reason,
+        );
+      }
+
+      // Barrier 2 post-commit check: if scope invalidated while SQLite COMMIT
+      // completed (`t_commit < t_event`), suppress UI update and defer physical
+      // GC cleanly to the next safe sweep (durable tickets remain in SQLite).
+      if (!_isManualAbandonmentFenceValid(
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedGeneration: actor.sessionGeneration,
+        capturedActorId: actor.userId,
+        capturedFamilyId: verifiedFamilyId,
+      )) {
+        return ManualAbandonmentResult(
+          status: ManualAbandonmentStatus.committedDeferredOnScopeChange,
+          draftOutcome: outcome,
+          reason: 'Draft abandonment committed before scope change; physical GC deferred to next safe sweep.',
+        );
+      }
+
+      final gcResults = <EvidenceGcExecutionResult>[];
+      for (final ticketId in outcome.mintedTicketIds) {
+        if (!_isManualAbandonmentFenceValid(
+          capturedEpoch: capturedEpoch,
+          capturedScopeEpoch: capturedScopeEpoch,
+          capturedGeneration: actor.sessionGeneration,
+          capturedActorId: actor.userId,
+          capturedFamilyId: verifiedFamilyId,
+        )) {
+          return ManualAbandonmentResult(
+            status: ManualAbandonmentStatus.committedDeferredOnScopeChange,
+            draftOutcome: outcome,
+            gcResults: List.unmodifiable(gcResults),
+            reason: 'Scope changed mid-GC sweep; remaining durable tickets preserved for next sweep.',
+          );
+        }
+        final gcResult = await evidenceFileStore.executeCommittedGcTicket(
+          ticketId: ticketId,
+          metadataStore: metadataStore,
+          draftStore: draftStore,
+        );
+        gcResults.add(gcResult);
+      }
+
+      return ManualAbandonmentResult(
+        status: ManualAbandonmentStatus.completed,
+        draftOutcome: outcome,
+        gcResults: List.unmodifiable(gcResults),
+      );
+    });
+  }
+
+  @override
+  Future<ManualAbandonmentResult> submitManualCommandAbandonment({
+    required String commandId,
+    required String targetFamilyId,
+    required PendingRewardCommand expectedCommand,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) async {
+    final precheck = await _verifyFreshOnlineAdultForAbandonment(
+      targetFamilyId: targetFamilyId,
+    );
+    if (precheck.blockedStatus != null || precheck.verifiedActor == null) {
+      return ManualAbandonmentResult(
+        status:
+            precheck.blockedStatus ??
+            ManualAbandonmentStatus.blockedNotVerifiedParentMode,
+        reason: precheck.blockedReason,
+      );
+    }
+
+    final actor = precheck.verifiedActor!;
+    final capturedEpoch = precheck.capturedEpoch;
+    final capturedScopeEpoch = precheck.capturedScopeEpoch;
+    final verifiedFamilyId = precheck.capturedFamilyId;
+
+    return _arbiter.run(() async {
+      if (!_isManualAbandonmentFenceValid(
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedGeneration: actor.sessionGeneration,
+        capturedActorId: actor.userId,
+        capturedFamilyId: verifiedFamilyId,
+      )) {
+        return const ManualAbandonmentResult(
+          status: ManualAbandonmentStatus.abortedBarrier1,
+          reason: 'Scope changed while waiting for production arbiter.',
+        );
+      }
+
+      final commandStore = ref.read(pendingRewardCommandStoreProvider);
+      final nowUtc = ref.read(appClockProvider)().toUtc();
+
+      final outcome = await commandStore.abandonCommandAtomically(
+        commandId: commandId,
+        verifiedFamilyId: verifiedFamilyId,
+        authenticatedActorId: actor.userId,
+        expectedCommand: expectedCommand,
+        commitFenceEpoch: capturedEpoch,
+        now: nowUtc,
+        preCommitGuard: () => _isManualAbandonmentFenceValid(
+          capturedEpoch: capturedEpoch,
+          capturedScopeEpoch: capturedScopeEpoch,
+          capturedGeneration: actor.sessionGeneration,
+          capturedActorId: actor.userId,
+          capturedFamilyId: verifiedFamilyId,
+        ),
+        onBeforePreCommitGuard: onBeforePreCommitGuard,
+        onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
+      );
+
+      if (!outcome.isAbandoned) {
+        return ManualAbandonmentResult(
+          status: _mapAbandonmentStatus(outcome.status),
+          commandOutcome: outcome,
+          reason: outcome.reason,
+        );
+      }
+
+      if (!_isManualAbandonmentFenceValid(
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedGeneration: actor.sessionGeneration,
+        capturedActorId: actor.userId,
+        capturedFamilyId: verifiedFamilyId,
+      )) {
+        return ManualAbandonmentResult(
+          status: ManualAbandonmentStatus.committedDeferredOnScopeChange,
+          commandOutcome: outcome,
+          reason: 'Command abandonment committed before scope change; stale UI update suppressed.',
+        );
+      }
+
+      return ManualAbandonmentResult(
+        status: ManualAbandonmentStatus.completed,
+        commandOutcome: outcome,
+      );
+    });
+  }
+
+  @override
+  Future<GcSweepSummary> runPendingEvidenceGcSweep() {
+    return _arbiter.run(() async {
+      if (!ref.mounted) return GcSweepSummary.empty;
+      final metadataStore = ref.read(localMetadataStoreProvider);
+      final draftStore = ref.read(localDraftStoreProvider);
+      final evidenceFileStore = ref.read(localEvidenceFileStoreProvider);
+
+      final rawPending = await metadataStore.readMetadata(
+        EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+      );
+      final PendingEvidenceGcV1 pendingGc;
+      try {
+        pendingGc = PendingEvidenceGcV1.parseOrEmpty(rawPending);
+      } on EvidenceGcLedgerCorruptException {
+        return GcSweepSummary.empty;
+      }
+      if (pendingGc.tickets.isEmpty) {
+        return GcSweepSummary.empty;
+      }
+
+      final results = <EvidenceGcExecutionResult>[];
+      var deleted = 0;
+      var alreadyAbsent = 0;
+      var deferredCap = 0;
+      var preservedConservative = 0;
+      var failed = 0;
+
+      for (final ticket in pendingGc.tickets) {
+        if (!ref.mounted) break;
+        final res = await evidenceFileStore.executeCommittedGcTicket(
+          ticketId: ticket.ticketId,
+          metadataStore: metadataStore,
+          draftStore: draftStore,
+          allowResumeInProgress: true,
+        );
+        results.add(res);
+        switch (res.status) {
+          case EvidenceGcExecutionStatus.deleted:
+            deleted++;
+          case EvidenceGcExecutionStatus.alreadyAbsent:
+            alreadyAbsent++;
+          case EvidenceGcExecutionStatus.deferredCapacityBlocked:
+            deferredCap++;
+          case EvidenceGcExecutionStatus.preservedConservative:
+            preservedConservative++;
+          case EvidenceGcExecutionStatus.deletionFailed:
+            failed++;
+          case EvidenceGcExecutionStatus.preservedReferenced:
+          case EvidenceGcExecutionStatus.rejectedMissingOrInvalidTicket:
+          case EvidenceGcExecutionStatus.rejectedTicketPathMismatch:
+          case EvidenceGcExecutionStatus.rejectedOutOfBounds:
+          case EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker:
+            break;
+        }
+      }
+
+      return GcSweepSummary(
+        results: List.unmodifiable(results),
+        ticketsProcessed: results.length,
+        deletedCount: deleted,
+        alreadyAbsentCount: alreadyAbsent,
+        deferredCapacityBlockedCount: deferredCap,
+        preservedConservativeCount: preservedConservative,
+        failedCount: failed,
+      );
+    });
   }
 
   void _applyInMemoryState(

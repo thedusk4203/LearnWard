@@ -56,6 +56,39 @@ final class SupabaseFamilyRepository implements FamilyRepository {
     return _mapMembership(Map<String, dynamic>.from(response));
   }
 
+  @override
+  Future<Map<String, dynamic>> exportFamilyDataJson(FamilyId familyId) async {
+    final response = await _client.rpc<dynamic>(
+      'export_family_data_json',
+      params: {'p_family_id': familyId.value},
+    );
+    if (response is! Map) {
+      throw const FormatException(
+        'export_family_data_json returned a non-object payload.',
+      );
+    }
+    final payload = Map<String, dynamic>.from(response);
+    final version = payload['export_version'];
+    if (version != 1) {
+      throw FormatException(
+        'Unexpected export_family_data_json export_version: $version',
+      );
+    }
+    final family = payload['family'];
+    if (family is! Map) {
+      throw const FormatException(
+        'export_family_data_json response is missing family metadata object.',
+      );
+    }
+    final returnedFamilyId = family['id']?.toString();
+    if (returnedFamilyId != familyId.value) {
+      throw StateError(
+        'export_family_data_json family scope mismatch: expected ${familyId.value}, got $returnedFamilyId.',
+      );
+    }
+    return payload;
+  }
+
   static Family _mapFamily(Map<String, dynamic> row) {
     return Family(
       id: FamilyId(row['id'] as String),

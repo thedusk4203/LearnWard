@@ -23,7 +23,19 @@ class AppDatabase extends _$AppDatabase
         LocalDraftStore,
         PendingRewardCommandStore,
         LegacyOutboxProvenanceSource {
-  AppDatabase(super.executor);
+  AppDatabase(
+    super.executor, {
+    this.evidenceIntegrityValidator,
+    this.requireEvidenceIntegrityValidator = false,
+    this.gcLedgerPolicy = const EvidenceGcLedgerPolicy(),
+  });
+
+  final EvidenceWriterIntegrityValidator? evidenceIntegrityValidator;
+  final bool requireEvidenceIntegrityValidator;
+  final EvidenceGcLedgerPolicy gcLedgerPolicy;
+
+  @override
+  bool get isEvidenceGcWriterFenceReady => evidenceIntegrityValidator != null;
 
   @override
   int get schemaVersion => 6;
@@ -582,6 +594,125 @@ class AppDatabase extends _$AppDatabase
     throw StateError('Exceeded SQLite busy retry attempts.');
   }
 
+  Future<void> _enforceDraftEvidenceWriteFencesLocked(
+    LocalAssessmentDraft draft,
+  ) async {
+    final rawPaths = <String>[
+      if (draft.localPhotoPath != null &&
+          draft.localPhotoPath!.trim().isNotEmpty)
+        draft.localPhotoPath!.trim(),
+      if (draft.localCompressedPhotoPath != null &&
+          draft.localCompressedPhotoPath!.trim().isNotEmpty)
+        draft.localCompressedPhotoPath!.trim(),
+    ];
+    if (rawPaths.isEmpty) return;
+
+    // 1. Always enforce SQLite-durable active GC tombstones & permanent
+    //    retired-path ledger inside the same BEGIN IMMEDIATE transaction.
+    final rawLedgers = await _readMetadataValuesLocked([
+      EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+      EvidenceGcMetadataKeys.retiredEvidencePathsV1,
+    ]);
+    final pendingGc = PendingEvidenceGcV1.parseOrEmpty(
+      rawLedgers[EvidenceGcMetadataKeys.pendingEvidenceGcV1],
+    );
+    final retiredLedger = RetiredEvidencePathsV1.parseOrEmpty(
+      rawLedgers[EvidenceGcMetadataKeys.retiredEvidencePathsV1],
+    );
+
+    for (final rawPath in rawPaths) {
+      final lexicalId = EvidencePathNormalizer.normalize(rawPath);
+      EvidencePathIdentity? managedId;
+      if (evidenceIntegrityValidator != null) {
+        managedId = await evidenceIntegrityValidator!.inspectManagedPathForGc(
+          rawPath,
+        );
+      }
+
+      if (pendingGc.matchesIdentity(lexicalId) ||
+          (managedId != null && pendingGc.matchesIdentity(managedId))) {
+        throw LocalEvidenceReferenceInvalidException(
+          localDraftId: draft.localDraftId,
+          code: LocalEvidenceReferenceInvalidCode.evidencePathTombstonedForGc,
+          message:
+              'Cannot persist draft ${draft.localDraftId}: evidence path is tombstoned for GC.',
+          redactedFileName: redactStoragePath(rawPath),
+        );
+      }
+      if (retiredLedger.matchesIdentity(lexicalId) ||
+          (managedId != null && retiredLedger.matchesIdentity(managedId))) {
+        throw LocalEvidenceReferenceInvalidException(
+          localDraftId: draft.localDraftId,
+          code: LocalEvidenceReferenceInvalidCode.evidencePathRetiredAfterGc,
+          message:
+              'Cannot persist draft ${draft.localDraftId}: evidence path was permanently retired after GC.',
+          redactedFileName: redactStoragePath(rawPath),
+        );
+      }
+    }
+
+    // 2. Enforce on-disk confinement, existence, magic bytes, size cap, and
+    //    canonical SHA-256 verification via EvidenceWriterIntegrityValidator.
+    final validator = evidenceIntegrityValidator;
+    if (validator != null) {
+      final validation = await validator.validateDraftEvidenceForWrite(draft);
+      if (!validation.isValid) {
+        throw LocalEvidenceReferenceInvalidException(
+          localDraftId: draft.localDraftId,
+          code:
+              validation.failureCode ??
+              LocalEvidenceReferenceInvalidCode.evidenceFileCorrupted,
+          message:
+              validation.reason ??
+              'Draft evidence file failed writer-side integrity validation.',
+        );
+      }
+    } else if (requireEvidenceIntegrityValidator) {
+      throw LocalEvidenceReferenceInvalidException(
+        localDraftId: draft.localDraftId,
+        code: LocalEvidenceReferenceInvalidCode.evidenceValidatorUnavailable,
+        message:
+            'EvidenceWriterIntegrityValidator is required in production mode.',
+      );
+    }
+  }
+
+  Future<int> _countDraftReferencesByIdentityLocked(
+    EvidencePathIdentity target, {
+    String? rawPath,
+  }) async {
+    final rows = await customSelect(
+      '''
+      SELECT local_draft_id, local_photo_path, local_compressed_photo_path
+      FROM local_assessment_drafts
+      WHERE (local_photo_path IS NOT NULL AND local_photo_path != '')
+         OR (local_compressed_photo_path IS NOT NULL AND local_compressed_photo_path != '')
+      ''',
+      readsFrom: {localAssessmentDrafts},
+    ).get();
+
+    var count = 0;
+    for (final row in rows) {
+      final photo = row.readNullable<String>('local_photo_path');
+      final canonical = row.readNullable<String>('local_compressed_photo_path');
+      var matched = false;
+      if (photo != null && photo.trim().isNotEmpty) {
+        if ((rawPath != null && photo == rawPath) ||
+            EvidencePathNormalizer.normalize(photo).matches(target)) {
+          matched = true;
+        }
+      }
+      if (!matched && canonical != null && canonical.trim().isNotEmpty) {
+        if ((rawPath != null && canonical == rawPath) ||
+            EvidencePathNormalizer.normalize(canonical).matches(target)) {
+          matched = true;
+        }
+      }
+      if (matched) count++;
+    }
+    return count;
+  }
+
   @override
   Future<void> saveLocalDraft(LocalAssessmentDraft draft) {
     return _withSqliteBusyRetry(() {
@@ -596,6 +727,7 @@ class AppDatabase extends _$AppDatabase
             : _mapRowToDraft(existingRow);
 
         validateLegacySaveLocalDraft(existing: existing, desired: draft);
+        await _enforceDraftEvidenceWriteFencesLocked(draft);
 
         await into(localAssessmentDrafts)
             .insertOnConflictUpdate(_draftToCompanion(draft));
@@ -621,6 +753,300 @@ class AppDatabase extends _$AppDatabase
     final rows = await query.get();
 
     return rows.map(_mapRowToDraft).toList();
+  }
+
+  @override
+  Future<List<LocalAssessmentDraft>> listLocalDraftsForFamily({
+    required String familyId,
+  }) async {
+    final trimmed = familyId.trim();
+    if (trimmed.isEmpty) {
+      return const [];
+    }
+    final query = select(localAssessmentDrafts)
+      ..where((entry) => entry.familyId.equals(trimmed))
+      ..orderBy([
+        (t) => OrderingTerm.desc(t.updatedAt),
+        (t) => OrderingTerm.asc(t.localDraftId),
+      ]);
+    final rows = await query.get();
+    return rows.map(_mapRowToDraft).toList();
+  }
+
+  @override
+  Future<DraftAbandonmentOutcome> abandonDraftAtomicallyWithGc({
+    required String localDraftId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required LocalAssessmentDraft expectedDraft,
+    required DraftAbandonmentReason reason,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) async {
+    final effectiveNow = now.toUtc();
+    var beforeHookExecuted = false;
+    var afterHookExecuted = false;
+
+    return _withSqliteBusyRetry(() async {
+      try {
+        return await transaction(() async {
+          final row =
+              await (select(localAssessmentDrafts)
+                    ..where((tbl) => tbl.localDraftId.equals(localDraftId)))
+                  .getSingleOrNull();
+          final current = row == null ? null : _mapRowToDraft(row);
+
+          final blocked = evaluateDraftManualAbandonmentPreconditions(
+            localDraftId: localDraftId,
+            verifiedFamilyId: verifiedFamilyId,
+            authenticatedActorId: authenticatedActorId,
+            current: current,
+            expectedDraft: expectedDraft,
+            reason: reason,
+            now: effectiveNow,
+            secondPrecisionTimestamps: true,
+          );
+          if (blocked != null) {
+            return blocked;
+          }
+
+          // Barrier 1: inside BEGIN IMMEDIATE transaction after full 30-col CAS
+          // check and immediately before synchronous preCommitGuard().
+          if (onBeforePreCommitGuard != null && !beforeHookExecuted) {
+            beforeHookExecuted = true;
+            await onBeforePreCommitGuard();
+          }
+
+          if (preCommitGuard != null && !preCommitGuard()) {
+            throw const _AbandonmentPreCommitGuardAborted();
+          }
+
+          final affectedRows =
+              await (delete(localAssessmentDrafts)..where(
+                    (tbl) =>
+                        tbl.localDraftId.equals(localDraftId) &
+                        tbl.familyId.equals(verifiedFamilyId) &
+                        tbl.leaseToken.isNull() &
+                        tbl.leaseExpiresAt.isNull(),
+                  ))
+                  .go();
+          if (affectedRows != 1) {
+            throw _AbandonmentCasConflict(current);
+          }
+
+          final auditId = _generateLeaseToken();
+          final candidateRawPaths = <String>[
+            if (current!.localPhotoPath != null &&
+                current.localPhotoPath!.trim().isNotEmpty)
+              current.localPhotoPath!.trim(),
+            if (current.localCompressedPhotoPath != null &&
+                current.localCompressedPhotoPath!.trim().isNotEmpty)
+              current.localCompressedPhotoPath!.trim(),
+          ];
+
+          final mintedTicketIds = <String>[];
+          var referencedCount = 0;
+          var conservativeCount = 0;
+          var deferredCapacityCount = 0;
+          final processedIdentities = <EvidencePathIdentity>[];
+
+          if (candidateRawPaths.isNotEmpty) {
+            final rawLedgers = await _readMetadataValuesLocked([
+              EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+              EvidenceGcMetadataKeys.retiredEvidencePathsV1,
+            ]);
+            var pendingGc = PendingEvidenceGcV1.parseOrEmpty(
+              rawLedgers[EvidenceGcMetadataKeys.pendingEvidenceGcV1],
+            );
+            final retiredLedger = RetiredEvidencePathsV1.parseOrEmpty(
+              rawLedgers[EvidenceGcMetadataKeys.retiredEvidencePathsV1],
+            );
+            var pendingModified = false;
+
+            for (final rawPath in candidateRawPaths) {
+              EvidencePathIdentity? identity;
+              if (evidenceIntegrityValidator != null) {
+                identity = await evidenceIntegrityValidator!
+                    .inspectManagedPathForGc(rawPath);
+              } else {
+                final lexical = EvidencePathNormalizer.normalize(rawPath);
+                if (lexical.confinedRelativePath != null) {
+                  identity = lexical;
+                }
+              }
+
+              if (identity == null ||
+                  identity.confinedRelativePath == null ||
+                  identity.confinedRelativePath!.isEmpty) {
+                conservativeCount++;
+                continue;
+              }
+              if (processedIdentities.any((seen) => seen.matches(identity!))) {
+                continue;
+              }
+              processedIdentities.add(identity);
+
+              final remainingRefs = await _countDraftReferencesByIdentityLocked(
+                identity,
+                rawPath: rawPath,
+              );
+              if (remainingRefs > 0) {
+                referencedCount++;
+                continue;
+              }
+
+              final existingTicket = pendingGc.findMatchingIdentity(identity);
+              if (existingTicket != null) {
+                mintedTicketIds.add(existingTicket.ticketId);
+                continue;
+              }
+
+              if (retiredLedger.matchesIdentity(identity)) {
+                // Path already permanently retired in retired_evidence_paths_v1.
+                continue;
+              }
+
+              final ticketId = _generateLeaseToken();
+              final canReserve =
+                  EvidenceGcCapacityEvaluator.canReserveSlotForNewPath(
+                    retired: retiredLedger,
+                    active: pendingGc,
+                    candidate: identity,
+                    sourceDraftId: localDraftId,
+                    policy: gcLedgerPolicy,
+                    ticketId: ticketId,
+                  );
+              if (!canReserve) {
+                deferredCapacityCount++;
+                continue;
+              }
+
+              final ticket = EvidenceGcTicketV1(
+                ticketId: ticketId,
+                confinedRelativePath: identity.confinedRelativePath!,
+                canonicalAbsolutePath: identity.canonicalAbsolutePath,
+                resolvedAbsolutePath: identity.resolvedAbsolutePath,
+                sourceDraftId: localDraftId,
+                sourceFamilyId: verifiedFamilyId,
+                abandonedByActorUserId: authenticatedActorId,
+                commitFenceEpoch: commitFenceEpoch,
+                abandonmentAuditId: auditId,
+                status: EvidenceGcTicketStatus.tombstonedPendingUnlink,
+                retirementSlotReserved: true,
+                createdAtUtc: effectiveNow,
+              );
+              pendingGc = pendingGc.addTicket(ticket);
+              pendingModified = true;
+              mintedTicketIds.add(ticketId);
+            }
+
+            if (pendingModified) {
+              await _applyMetadataMutationsLocked([
+                MetadataMutation.upsert(
+                  key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+                  value: pendingGc.toJsonString(),
+                  updatedAt: effectiveNow,
+                ),
+              ]);
+            }
+          }
+
+          final gcDisposition = _deriveGcDisposition(
+            hasCandidates: candidateRawPaths.isNotEmpty,
+            mintedCount: mintedTicketIds.length,
+            referencedCount: referencedCount,
+            conservativeCount: conservativeCount,
+            deferredCapacityCount: deferredCapacityCount,
+          );
+
+          final rawAudit = await _readMetadataValuesLocked([
+            EvidenceGcMetadataKeys.lastManualRecoveryAuditV1,
+          ]);
+          final nextAuditLog =
+              ManualRecoveryAuditLogV1.parseOrEmpty(
+                rawAudit[EvidenceGcMetadataKeys.lastManualRecoveryAuditV1],
+              ).append(
+                ManualRecoveryAuditEntry(
+                  auditId: auditId,
+                  recordType: 'draft',
+                  recordId: localDraftId,
+                  familyId: verifiedFamilyId,
+                  actorUserId: authenticatedActorId,
+                  reason: reason.wireValue,
+                  commitFenceEpoch: commitFenceEpoch,
+                  abandonedAtUtc: effectiveNow,
+                  gcDisposition: gcDisposition.name,
+                ),
+              );
+          await _applyMetadataMutationsLocked([
+            MetadataMutation.upsert(
+              key: EvidenceGcMetadataKeys.lastManualRecoveryAuditV1,
+              value: nextAuditLog.toJsonString(),
+              updatedAt: effectiveNow,
+            ),
+          ]);
+
+          // Barrier 2: post-guard/post-write pre-COMMIT window inside active
+          // SQLite BEGIN IMMEDIATE transaction.
+          if (onAfterGuardBeforeCommit != null && !afterHookExecuted) {
+            afterHookExecuted = true;
+            await onAfterGuardBeforeCommit();
+          }
+
+          return DraftAbandonmentOutcome(
+            status: AbandonmentStatus.abandoned,
+            localDraftId: localDraftId,
+            mintedTicketIds: List.unmodifiable(mintedTicketIds),
+            gcDisposition: gcDisposition,
+            deferredCapacityBlockedCount: deferredCapacityCount,
+            auditId: auditId,
+          );
+        });
+      } on _AbandonmentPreCommitGuardAborted {
+        return DraftAbandonmentOutcome(
+          status: AbandonmentStatus.abortedPreCommitGuard,
+          localDraftId: localDraftId,
+          reason:
+              'Draft abandonment rolled back by preCommitGuard before commit.',
+        );
+      } on _AbandonmentCasConflict catch (e) {
+        return DraftAbandonmentOutcome(
+          status: AbandonmentStatus.concurrencyConflict,
+          localDraftId: localDraftId,
+          reason: 'Draft changed concurrently during abandonment.',
+          currentDraft: e.currentDraft,
+        );
+      }
+    });
+  }
+
+  static EvidenceGcDisposition _deriveGcDisposition({
+    required bool hasCandidates,
+    required int mintedCount,
+    required int referencedCount,
+    required int conservativeCount,
+    required int deferredCapacityCount,
+  }) {
+    if (!hasCandidates) return EvidenceGcDisposition.noEvidence;
+    if (mintedCount > 0 && deferredCapacityCount > 0) {
+      return EvidenceGcDisposition.partialTicketsAndDeferredCapacityBlocked;
+    }
+    if (deferredCapacityCount > 0) {
+      return EvidenceGcDisposition.deferredCapacityBlocked;
+    }
+    if (mintedCount > 0) {
+      return EvidenceGcDisposition.ticketsMinted;
+    }
+    if (referencedCount > 0) {
+      return EvidenceGcDisposition.preservedReferenced;
+    }
+    if (conservativeCount > 0) {
+      return EvidenceGcDisposition.preservedConservative;
+    }
+    return EvidenceGcDisposition.noEvidence;
   }
 
   @override
@@ -833,14 +1259,40 @@ class AppDatabase extends _$AppDatabase
 
   @override
   Future<int> countDraftReferencesToFile(String filePath) async {
-    final query = select(localAssessmentDrafts)
-      ..where(
-        (t) =>
-            t.localPhotoPath.equals(filePath) |
-            t.localCompressedPhotoPath.equals(filePath),
-      );
-    final rows = await query.get();
-    return rows.length;
+    final trimmed = filePath.trim();
+    if (trimmed.isEmpty) return 0;
+    final canonicalTarget = EvidencePathNormalizer.canonicalizeLexicalPath(
+      trimmed,
+    );
+    final rows = await customSelect(
+      '''
+      SELECT local_photo_path, local_compressed_photo_path
+      FROM local_assessment_drafts
+      WHERE (local_photo_path IS NOT NULL AND local_photo_path != '')
+         OR (local_compressed_photo_path IS NOT NULL AND local_compressed_photo_path != '')
+      ''',
+      readsFrom: {localAssessmentDrafts},
+    ).get();
+
+    var count = 0;
+    for (final row in rows) {
+      final photo = row.readNullable<String>('local_photo_path');
+      final canonical = row.readNullable<String>('local_compressed_photo_path');
+      final photoMatch =
+          photo != null &&
+          photo.trim().isNotEmpty &&
+          (photo == trimmed ||
+              EvidencePathNormalizer.canonicalizeLexicalPath(photo) ==
+                  canonicalTarget);
+      final canonMatch =
+          canonical != null &&
+          canonical.trim().isNotEmpty &&
+          (canonical == trimmed ||
+              EvidencePathNormalizer.canonicalizeLexicalPath(canonical) ==
+                  canonicalTarget);
+      if (photoMatch || canonMatch) count++;
+    }
+    return count;
   }
 
   static const String _draftValidWireStatusSql =
@@ -968,6 +1420,25 @@ class AppDatabase extends _$AppDatabase
           }
 
           final persistedTarget = eval.draft!;
+          try {
+            await _enforceDraftEvidenceWriteFencesLocked(persistedTarget);
+          } on LocalEvidenceReferenceInvalidException catch (e) {
+            final isTombstoneOrRetired =
+                e.code ==
+                    LocalEvidenceReferenceInvalidCode
+                        .evidencePathTombstonedForGc ||
+                e.code ==
+                    LocalEvidenceReferenceInvalidCode
+                        .evidencePathRetiredAfterGc;
+            return DraftCasResult(
+              status: isTombstoneOrRetired
+                  ? DraftCasStatus.casConflict
+                  : DraftCasStatus.invalidInput,
+              draft: existing,
+              reason: e.code,
+            );
+          }
+
           if (expected == null) {
             await into(localAssessmentDrafts).insert(
               _draftToCompanion(persistedTarget),
@@ -2477,6 +2948,123 @@ $backoffSql;
         .toList();
   }
 
+  @override
+  Future<CommandAbandonmentOutcome> abandonCommandAtomically({
+    required String commandId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required PendingRewardCommand expectedCommand,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) async {
+    final effectiveNow = now.toUtc();
+    var beforeHookExecuted = false;
+    var afterHookExecuted = false;
+
+    return _withSqliteBusyRetry(() async {
+      try {
+        return await transaction(() async {
+          final row = await (select(
+            pendingRewardCommands,
+          )..where((tbl) => tbl.commandId.equals(commandId))).getSingleOrNull();
+          final current = row == null ? null : _mapRowToPendingCommand(row);
+
+          final blocked = evaluateCommandManualAbandonmentPreconditions(
+            commandId: commandId,
+            verifiedFamilyId: verifiedFamilyId,
+            authenticatedActorId: authenticatedActorId,
+            current: current,
+            expectedCommand: expectedCommand,
+            secondPrecisionTimestamps: true,
+          );
+          if (blocked != null) {
+            return blocked;
+          }
+
+          if (onBeforePreCommitGuard != null && !beforeHookExecuted) {
+            beforeHookExecuted = true;
+            await onBeforePreCommitGuard();
+          }
+
+          if (preCommitGuard != null && !preCommitGuard()) {
+            throw const _AbandonmentPreCommitGuardAborted();
+          }
+
+          final affectedRows =
+              await (delete(pendingRewardCommands)..where(
+                    (tbl) =>
+                        tbl.commandId.equals(commandId) &
+                        tbl.familyId.equals(verifiedFamilyId) &
+                        tbl.leaseToken.isNull() &
+                        tbl.leaseExpiresAt.isNull(),
+                  ))
+                  .go();
+          if (affectedRows != 1) {
+            throw _CommandAbandonmentCasConflict(current);
+          }
+
+          final auditId = _generateLeaseToken();
+          final rawAudit = await _readMetadataValuesLocked([
+            EvidenceGcMetadataKeys.lastManualRecoveryAuditV1,
+          ]);
+          final nextAuditLog =
+              ManualRecoveryAuditLogV1.parseOrEmpty(
+                rawAudit[EvidenceGcMetadataKeys.lastManualRecoveryAuditV1],
+              ).append(
+                ManualRecoveryAuditEntry(
+                  auditId: auditId,
+                  recordType: 'command',
+                  recordId: commandId,
+                  familyId: verifiedFamilyId,
+                  actorUserId: authenticatedActorId,
+                  reason:
+                      current!.recoveryState ==
+                          CommandRecoveryState.terminalError
+                      ? 'pre_dispatch_terminal_error'
+                      : 'confirmed_committed_local_cache',
+                  commitFenceEpoch: commitFenceEpoch,
+                  abandonedAtUtc: effectiveNow,
+                ),
+              );
+          await _applyMetadataMutationsLocked([
+            MetadataMutation.upsert(
+              key: EvidenceGcMetadataKeys.lastManualRecoveryAuditV1,
+              value: nextAuditLog.toJsonString(),
+              updatedAt: effectiveNow,
+            ),
+          ]);
+
+          if (onAfterGuardBeforeCommit != null && !afterHookExecuted) {
+            afterHookExecuted = true;
+            await onAfterGuardBeforeCommit();
+          }
+
+          return CommandAbandonmentOutcome(
+            status: AbandonmentStatus.abandoned,
+            commandId: commandId,
+            auditId: auditId,
+          );
+        });
+      } on _AbandonmentPreCommitGuardAborted {
+        return CommandAbandonmentOutcome(
+          status: AbandonmentStatus.abortedPreCommitGuard,
+          commandId: commandId,
+          reason: 'Command abandonment rolled back by preCommitGuard before commit.',
+        );
+      } on _CommandAbandonmentCasConflict catch (e) {
+        return CommandAbandonmentOutcome(
+          status: AbandonmentStatus.concurrencyConflict,
+          commandId: commandId,
+          reason: 'Command changed concurrently during abandonment.',
+          currentCommand: e.currentCommand,
+        );
+      }
+    });
+  }
+
   PendingRewardCommand _mapRowToPendingCommand(PendingRewardCommandEntry row) {
     return PendingRewardCommand(
       id: row.id,
@@ -2504,4 +3092,18 @@ $backoffSql;
 
 final class _MetadataCasAborted implements Exception {
   const _MetadataCasAborted();
+}
+
+final class _AbandonmentPreCommitGuardAborted implements Exception {
+  const _AbandonmentPreCommitGuardAborted();
+}
+
+final class _AbandonmentCasConflict implements Exception {
+  const _AbandonmentCasConflict(this.currentDraft);
+  final LocalAssessmentDraft? currentDraft;
+}
+
+final class _CommandAbandonmentCasConflict implements Exception {
+  const _CommandAbandonmentCasConflict(this.currentCommand);
+  final PendingRewardCommand? currentCommand;
 }

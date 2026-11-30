@@ -164,6 +164,45 @@ final class _CrashableLocalDraftStore implements LocalDraftStore {
   }
 
   @override
+  bool get isEvidenceGcWriterFenceReady => inner.isEvidenceGcWriterFenceReady;
+
+  @override
+  Future<List<LocalAssessmentDraft>> listLocalDraftsForFamily({
+    required String familyId,
+  }) {
+    _checkAlive('listLocalDraftsForFamily');
+    return inner.listLocalDraftsForFamily(familyId: familyId);
+  }
+
+  @override
+  Future<DraftAbandonmentOutcome> abandonDraftAtomicallyWithGc({
+    required String localDraftId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required LocalAssessmentDraft expectedDraft,
+    required DraftAbandonmentReason reason,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) {
+    _checkAlive('abandonDraftAtomicallyWithGc');
+    return inner.abandonDraftAtomicallyWithGc(
+      localDraftId: localDraftId,
+      verifiedFamilyId: verifiedFamilyId,
+      authenticatedActorId: authenticatedActorId,
+      expectedDraft: expectedDraft,
+      reason: reason,
+      commitFenceEpoch: commitFenceEpoch,
+      now: now,
+      preCommitGuard: preCommitGuard,
+      onBeforePreCommitGuard: onBeforePreCommitGuard,
+      onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
+    );
+  }
+
+  @override
   Future<DraftCasResult> acquireDraftClaim({
     required String localDraftId,
     required String actorUserId,

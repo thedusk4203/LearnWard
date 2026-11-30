@@ -61,4 +61,46 @@ final class FakeFamilyRepository implements FamilyRepository {
         .where((m) => m.familyId == familyId && m.authUserId == currentUserId)
         .firstOrNull;
   }
+
+  /// Optional custom export payload responder for deterministic testing.
+  Future<Map<String, dynamic>> Function(FamilyId familyId)?
+  onExportFamilyDataJson;
+
+  @override
+  Future<Map<String, dynamic>> exportFamilyDataJson(FamilyId familyId) async {
+    if (onExportFamilyDataJson != null) {
+      return onExportFamilyDataJson!(familyId);
+    }
+    final family = families.where((f) => f.id == familyId).firstOrNull;
+    if (family == null) {
+      throw StateError('Family not found: ${familyId.value}');
+    }
+    final membership = await getMyMembership(familyId);
+    if (membership == null || !membership.isActive) {
+      throw StateError(
+        'Insufficient permission to export family ${familyId.value}.',
+      );
+    }
+    return {
+      'export_version': 1,
+      'exported_at': DateTime.now().toUtc().toIso8601String(),
+      'family': {
+        'id': family.id.value,
+        'name': family.name,
+        'timezone': family.timezone,
+        'locale': family.locale,
+      },
+      'children': const <Map<String, dynamic>>[],
+      'child_balances': const <Map<String, dynamic>>[],
+      'assessments': const <Map<String, dynamic>>[],
+      'assessment_evidence': const <Map<String, dynamic>>[],
+      'verified_learning_events': const <Map<String, dynamic>>[],
+      'mastery_states': const <Map<String, dynamic>>[],
+      'growth_events': const <Map<String, dynamic>>[],
+      'xp_ledger': const <Map<String, dynamic>>[],
+      'rp_ledger': const <Map<String, dynamic>>[],
+      'reward_redemptions': const <Map<String, dynamic>>[],
+      'wheel_spins': const <Map<String, dynamic>>[],
+    };
+  }
 }

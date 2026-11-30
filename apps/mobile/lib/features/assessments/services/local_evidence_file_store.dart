@@ -1,11 +1,75 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:learnward_application/learnward_application.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../../shared/utils/uuid_generator.dart';
+
+/// Machine-readable outcome for confined evidence reads performed during export
+/// (`docs/27 §6.4`, `C1-I06`, `AUDIT-4C1-04`).
+enum ConfinedEvidenceExportReadStatus {
+  ok,
+  missingOnDisk,
+  outOfBoundsOrSymlink,
+  oversizedOrEmpty,
+  corruptedOrUnsupportedMediaType,
+  ioError,
+}
+
+/// Typed result of [LocalEvidenceFileStore.readConfinedEvidenceForExport].
+final class ConfinedEvidenceExportRead {
+  const ConfinedEvidenceExportRead._({
+    required this.status,
+    required this.redactedFileName,
+    this.bytes,
+    this.mediaType,
+    this.fileExtension,
+    this.byteLength,
+    this.sha256Checksum,
+    this.reason,
+  });
+
+  ConfinedEvidenceExportRead.ok({
+    required List<int> bytes,
+    required String mediaType,
+    required String fileExtension,
+    required int byteLength,
+    required String sha256Checksum,
+    required String redactedFileName,
+  }) : this._(
+         status: ConfinedEvidenceExportReadStatus.ok,
+         redactedFileName: redactedFileName,
+         bytes: Uint8List.fromList(bytes),
+         mediaType: mediaType,
+         fileExtension: fileExtension,
+         byteLength: byteLength,
+         sha256Checksum: sha256Checksum,
+       );
+
+  const ConfinedEvidenceExportRead.failure({
+    required ConfinedEvidenceExportReadStatus status,
+    required String redactedFileName,
+    required String reason,
+  }) : this._(
+         status: status,
+         redactedFileName: redactedFileName,
+         reason: reason,
+       );
+
+  final ConfinedEvidenceExportReadStatus status;
+  final String redactedFileName;
+  final Uint8List? bytes;
+  final String? mediaType;
+  final String? fileExtension;
+  final int? byteLength;
+  final String? sha256Checksum;
+  final String? reason;
+
+  bool get isOk => status == ConfinedEvidenceExportReadStatus.ok;
+}
 
 /// Machine-readable classification for [EvidenceStorageException].
 enum EvidenceStorageFailureKind {
@@ -170,6 +234,35 @@ abstract interface class LocalEvidenceFileStore
   Future<VerifiedCanonicalEvidence> readVerifiedCanonicalSnapshot({
     required LocalAssessmentDraft draft,
   });
+
+  /// Reads an evidence file for local export strictly enforcing `draft_evidence/`
+  /// path confinement, non-symlink regular file checks, `<= 10 MiB` bounds,
+  /// JPEG/PNG magic-byte validation, and SHA-256 computation (`docs/27 §6.4`,
+  /// `C1-I06`, `AUDIT-4C1-04`).
+  Future<ConfinedEvidenceExportRead> readConfinedEvidenceForExport(
+    String filePath,
+  );
+
+  /// Executes physical evidence unlinking ONLY after loading and validating a
+  /// durable SQLite `EvidenceGcTicketV1` directly from [metadataStore],
+  /// verifying path confinement, zero draft references, and guaranteed durable
+  /// retirement capacity (`R + A <= C`), followed by atomic `L3` retirement into
+  /// `retired_evidence_paths_v1` (`docs/27 §5.3, §6.4`, `C1-I13`, `C1-I14`).
+  ///
+  /// Zero caller boolean trust flags. Fails closed to `preservedConservative`
+  /// if [draftStore.isEvidenceGcWriterFenceReady] is false, or to
+  /// `deferredCapacityBlocked` if durable retirement storage cannot be guaranteed.
+  Future<EvidenceGcExecutionResult> executeCommittedGcTicket({
+    required String ticketId,
+    required LocalMetadataStore metadataStore,
+    required LocalDraftStore draftStore,
+    EvidenceGcLedgerPolicy ledgerPolicy = const EvidenceGcLedgerPolicy(),
+    bool allowResumeInProgress = false,
+    Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
+    Future<void> Function(EvidenceGcTicketV1 ticket)?
+    onAfterUnlinkBeforeFinalizeForTest,
+    Future<void> Function(String filePath)? unlinkFileOverrideForTest,
+  });
 }
 
 final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
@@ -196,6 +289,10 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
 
   /// Clock seam for deterministic timestamping. Defaults to [DateTime.now].
   final DateTime Function() _clock;
+
+  /// In-process guard preventing overlapping execution on the exact same
+  /// `ticketId` within one store instance.
+  final Set<String> _inFlightTicketIds = <String>{};
 
   Future<Directory> _getEvidenceDirectory() async {
     final Directory base =
@@ -772,5 +869,744 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
         reason: 'Unexpected error in deleteEvidenceIfUnreferenced: $e',
       );
     }
+  }
+
+  /// Inspects [filePath] against `draft_evidence/` confinement and returns a
+  /// normalized [EvidencePathIdentity], or `null` if out-of-bounds or a symlink.
+  Future<EvidencePathIdentity?> inspectManagedPathForGc(String filePath) async {
+    final trimmed = filePath.trim();
+    if (trimmed.isEmpty) return null;
+    final inspection = await _inspectConfinedPath(trimmed);
+    if (!inspection.inBounds || inspection.isSymlinkEscape) {
+      return null;
+    }
+    if (inspection.entityType != FileSystemEntityType.notFound &&
+        inspection.entityType != FileSystemEntityType.file) {
+      return null;
+    }
+    final relative =
+        EvidencePathNormalizer.extractConfinedRelativePath(
+          inspection.resolvedFilePath ?? inspection.canonicalFilePath,
+          evidenceDirectoryPath: inspection.resolvedEvidenceDir,
+        ) ??
+        EvidencePathNormalizer.extractConfinedRelativePath(
+          inspection.canonicalFilePath,
+          evidenceDirectoryPath: inspection.canonicalEvidenceDir,
+        );
+    if (relative == null || relative.isEmpty) {
+      return null;
+    }
+    return EvidencePathIdentity(
+      confinedRelativePath: relative,
+      canonicalAbsolutePath: EvidencePathNormalizer.canonicalizeLexicalPath(
+        inspection.canonicalFilePath,
+      ),
+      resolvedAbsolutePath: inspection.resolvedFilePath == null
+          ? null
+          : EvidencePathNormalizer.canonicalizeLexicalPath(
+              inspection.resolvedFilePath!,
+            ),
+    );
+  }
+
+  @override
+  Future<ConfinedEvidenceExportRead> readConfinedEvidenceForExport(
+    String filePath,
+  ) async {
+    final redactedName = redactStoragePath(filePath);
+    try {
+      final inspection = await _inspectConfinedPath(filePath);
+      if (!inspection.inBounds || inspection.isSymlinkEscape) {
+        return ConfinedEvidenceExportRead.failure(
+          status: ConfinedEvidenceExportReadStatus.outOfBoundsOrSymlink,
+          redactedFileName: redactedName,
+          reason: inspection.errorReason ?? 'Evidence path rejected due to directory confinement or symlink policy.',
+        );
+      }
+      if (inspection.entityType == FileSystemEntityType.notFound) {
+        return ConfinedEvidenceExportRead.failure(
+          status: ConfinedEvidenceExportReadStatus.missingOnDisk,
+          redactedFileName: redactedName,
+          reason: 'Evidence file is missing on disk.',
+        );
+      }
+      if (inspection.entityType != FileSystemEntityType.file ||
+          inspection.resolvedFilePath == null) {
+        return ConfinedEvidenceExportRead.failure(
+          status: ConfinedEvidenceExportReadStatus.outOfBoundsOrSymlink,
+          redactedFileName: redactedName,
+          reason:
+              inspection.errorReason ??
+              'Evidence target is not a regular file.',
+        );
+      }
+
+      final file = File(inspection.resolvedFilePath!);
+      final length = file.lengthSync();
+      if (length <= 0 || length > AssessmentEvidenceStorage.maxFileSizeBytes) {
+        return ConfinedEvidenceExportRead.failure(
+          status: ConfinedEvidenceExportReadStatus.oversizedOrEmpty,
+          redactedFileName: redactedName,
+          reason: 'Evidence file byte length $length is outside (0, 10 MiB].',
+        );
+      }
+      final bytes = file.readAsBytesSync();
+      final InspectedEvidenceBytes inspected;
+      try {
+        inspected = inspectAndValidateEvidenceBytes(bytes);
+      } on CanonicalEvidenceValidationException catch (e) {
+        return ConfinedEvidenceExportRead.failure(
+          status:
+              ConfinedEvidenceExportReadStatus.corruptedOrUnsupportedMediaType,
+          redactedFileName: redactedName,
+          reason: e.message,
+        );
+      }
+
+      return ConfinedEvidenceExportRead.ok(
+        bytes: inspected.bytes,
+        mediaType: inspected.mediaType,
+        fileExtension: inspected.fileExtension,
+        byteLength: inspected.byteLength,
+        sha256Checksum: inspected.sha256Checksum,
+        redactedFileName: redactedName,
+      );
+    } on FileSystemException catch (e) {
+      return ConfinedEvidenceExportRead.failure(
+        status: ConfinedEvidenceExportReadStatus.ioError,
+        redactedFileName: redactedName,
+        reason: 'I/O error reading confined evidence file: ${e.message}',
+      );
+    } catch (e) {
+      return ConfinedEvidenceExportRead.failure(
+        status: ConfinedEvidenceExportReadStatus.ioError,
+        redactedFileName: redactedName,
+        reason: 'Unexpected error reading confined evidence file: $e',
+      );
+    }
+  }
+
+  Future<int> _countReferencesAcrossPathVariants({
+    required LocalDraftStore draftStore,
+    required EvidenceGcTicketV1 ticket,
+    required String canonicalFilePath,
+    required String? resolvedFilePath,
+  }) async {
+    final variants = <String>{
+      canonicalFilePath,
+      ticket.canonicalAbsolutePath,
+      ?resolvedFilePath,
+      ?ticket.resolvedAbsolutePath,
+    };
+    var maxCount = 0;
+    for (final variant in variants) {
+      final count = await draftStore.countDraftReferencesToFile(variant);
+      if (count > maxCount) maxCount = count;
+    }
+    return maxCount;
+  }
+
+  @override
+  Future<EvidenceGcExecutionResult> executeCommittedGcTicket({
+    required String ticketId,
+    required LocalMetadataStore metadataStore,
+    required LocalDraftStore draftStore,
+    EvidenceGcLedgerPolicy ledgerPolicy = const EvidenceGcLedgerPolicy(),
+    bool allowResumeInProgress = false,
+    Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
+    Future<void> Function(EvidenceGcTicketV1 ticket)?
+    onAfterUnlinkBeforeFinalizeForTest,
+    Future<void> Function(String filePath)? unlinkFileOverrideForTest,
+  }) async {
+    final trimmedTicketId = ticketId.trim();
+    if (trimmedTicketId.isEmpty) {
+      return EvidenceGcExecutionResult(
+        status: EvidenceGcExecutionStatus.rejectedMissingOrInvalidTicket,
+        ticketId: ticketId,
+        reason: 'Ticket ID cannot be empty.',
+      );
+    }
+
+    // Fail-closed safety clause (C1-I13, R44-01, R44-05):
+    // Refuse physical unlinking unless universal draft writer fences + integrity
+    // validation are active on the target draft store.
+    if (!draftStore.isEvidenceGcWriterFenceReady) {
+      return EvidenceGcExecutionResult(
+        status: EvidenceGcExecutionStatus.preservedConservative,
+        ticketId: trimmedTicketId,
+        reason: 'Physical GC is disabled because EvidenceWriterIntegrityValidator is not active on draftStore.',
+      );
+    }
+
+    if (!_inFlightTicketIds.add(trimmedTicketId)) {
+      return EvidenceGcExecutionResult(
+        status: EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+        ticketId: trimmedTicketId,
+        reason: 'Ticket is already being executed in-process.',
+      );
+    }
+
+    try {
+      // -----------------------------------------------------------------------
+      // L2: Load & validate SQLite ticket, check confinement, 0 refs, and
+      //     guaranteed durable retirement capacity, then CAS claim.
+      // -----------------------------------------------------------------------
+      EvidenceGcTicketV1? claimedTicket;
+      String? targetDiskPath;
+      String? targetCanonicalPath;
+      String? targetResolvedPath;
+      var wasAlreadyAbsent = false;
+      var sawPendingOnInitialRead = false;
+
+      for (var claimAttempt = 0; claimAttempt < 8; claimAttempt++) {
+        final rawPending = await metadataStore.readMetadata(
+          EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+        );
+        final rawRetired = await metadataStore.readMetadata(
+          EvidenceGcMetadataKeys.retiredEvidencePathsV1,
+        );
+        final PendingEvidenceGcV1 pendingGc;
+        final RetiredEvidencePathsV1 retiredLedger;
+        try {
+          pendingGc = PendingEvidenceGcV1.parseOrEmpty(rawPending);
+          retiredLedger = RetiredEvidencePathsV1.parseOrEmpty(rawRetired);
+        } on EvidenceGcLedgerCorruptException catch (e) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.rejectedMissingOrInvalidTicket,
+            ticketId: trimmedTicketId,
+            reason: e.message,
+          );
+        }
+
+        final ticket = pendingGc.findByTicketId(trimmedTicketId);
+        if (ticket == null) {
+          if (sawPendingOnInitialRead) {
+            return EvidenceGcExecutionResult(
+              status:
+                  EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+              ticketId: trimmedTicketId,
+              reason: 'Ticket was finalized concurrently by another GC worker.',
+            );
+          }
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.rejectedMissingOrInvalidTicket,
+            ticketId: trimmedTicketId,
+            reason:
+                'No durable EvidenceGcTicketV1 found in pending_evidence_gc_v1 for $trimmedTicketId.',
+          );
+        }
+
+        if (claimAttempt == 0 &&
+            ticket.status == EvidenceGcTicketStatus.tombstonedPendingUnlink) {
+          sawPendingOnInitialRead = true;
+        }
+
+        // Verify path confinement and ticket path-identity agreement.
+        final evidenceDir = await _getEvidenceDirectory();
+        final expectedPathFromRelative = p.join(
+          evidenceDir.path,
+          ticket.confinedRelativePath,
+        );
+        final inspection = await _inspectConfinedPath(
+          ticket.canonicalAbsolutePath,
+        );
+        final relInspection = await _inspectConfinedPath(
+          expectedPathFromRelative,
+        );
+
+        if (!inspection.inBounds ||
+            inspection.isSymlinkEscape ||
+            !relInspection.inBounds ||
+            relInspection.isSymlinkEscape) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.rejectedOutOfBounds,
+            ticketId: trimmedTicketId,
+            filePath: ticket.canonicalAbsolutePath,
+            reason: inspection.errorReason ?? relInspection.errorReason ?? 'GC ticket targets a path outside draft_evidence/ or a symlink.',
+          );
+        }
+
+        final inspectedRelative =
+            EvidencePathNormalizer.extractConfinedRelativePath(
+              inspection.resolvedFilePath ?? inspection.canonicalFilePath,
+              evidenceDirectoryPath: inspection.resolvedEvidenceDir,
+            ) ??
+            EvidencePathNormalizer.extractConfinedRelativePath(
+              inspection.canonicalFilePath,
+              evidenceDirectoryPath: inspection.canonicalEvidenceDir,
+            );
+        if (inspectedRelative == null ||
+            inspectedRelative.toLowerCase() !=
+                ticket.confinedRelativePath.toLowerCase()) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.rejectedTicketPathMismatch,
+            ticketId: trimmedTicketId,
+            filePath: ticket.canonicalAbsolutePath,
+            reason: 'Ticket canonicalAbsolutePath does not match confinedRelativePath.',
+          );
+        }
+
+        if (inspection.entityType != FileSystemEntityType.notFound &&
+            inspection.entityType != FileSystemEntityType.file) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.rejectedOutOfBounds,
+            ticketId: trimmedTicketId,
+            filePath: inspection.canonicalFilePath,
+            reason: 'GC target is not a regular file.',
+          );
+        }
+
+        final refCount = await _countReferencesAcrossPathVariants(
+          draftStore: draftStore,
+          ticket: ticket,
+          canonicalFilePath: inspection.canonicalFilePath,
+          resolvedFilePath: inspection.resolvedFilePath,
+        );
+        if (refCount > 0) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.preservedReferenced,
+            ticketId: trimmedTicketId,
+            filePath: inspection.canonicalFilePath,
+            referenceCount: refCount,
+            reason:
+                'Preserved because $refCount SQLite draft reference(s) still exist.',
+          );
+        }
+
+        // Pre-unlink durable retirement capacity guarantee (R44-05):
+        // Never unlink unless durable retirement storage is guaranteed.
+        // Never drop an active ticket when capacity is exhausted.
+        final capacityGuaranteed =
+            EvidenceGcCapacityEvaluator.canGuaranteeRetirementForTicket(
+              retired: retiredLedger,
+              active: pendingGc,
+              ticket: ticket,
+              policy: ledgerPolicy,
+            );
+        if (!capacityGuaranteed) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.deferredCapacityBlocked,
+            ticketId: trimmedTicketId,
+            filePath: inspection.canonicalFilePath,
+            reason: 'Retired-path ledger is at capacity; physical unlink deferred and active ticket retained blocking.',
+          );
+        }
+
+        if (ticket.status == EvidenceGcTicketStatus.unlinkingInProgress) {
+          if (!allowResumeInProgress || sawPendingOnInitialRead) {
+            // Another concurrent GC worker already claimed this ticket.
+            return EvidenceGcExecutionResult(
+              status:
+                  EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+              ticketId: trimmedTicketId,
+              filePath: inspection.canonicalFilePath,
+              reason: 'Ticket was already claimed concurrently by another GC worker.',
+            );
+          }
+          // Explicit restart/crash recovery (`allowResumeInProgress: true`):
+          // resume idempotently after verifying capacity guarantee above.
+          claimedTicket = ticket;
+          targetCanonicalPath = inspection.canonicalFilePath;
+          targetResolvedPath = inspection.resolvedFilePath;
+          targetDiskPath =
+              inspection.resolvedFilePath ?? inspection.canonicalFilePath;
+          wasAlreadyAbsent =
+              inspection.entityType == FileSystemEntityType.notFound;
+          break;
+        }
+
+        // CAS transition: tombstoned_pending_unlink -> unlinking_in_progress.
+        final nowUtc = _clock().toUtc();
+        final nextTicket = ticket.copyWith(
+          status: EvidenceGcTicketStatus.unlinkingInProgress,
+          resolvedAbsolutePath: inspection.resolvedFilePath == null
+              ? ticket.resolvedAbsolutePath
+              : EvidencePathNormalizer.canonicalizeLexicalPath(
+                  inspection.resolvedFilePath!,
+                ),
+          attemptCount: ticket.attemptCount + 1,
+          lastAttemptAtUtc: nowUtc,
+        );
+        final nextPending = pendingGc.replaceTicket(nextTicket);
+        final casCommitted = await metadataStore.compareAndSwapMetadataBatch(
+          expectedValues: {
+            EvidenceGcMetadataKeys.pendingEvidenceGcV1: rawPending,
+            EvidenceGcMetadataKeys.retiredEvidencePathsV1: rawRetired,
+          },
+          mutations: [
+            MetadataMutation.upsert(
+              key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+              value: nextPending.toJsonString(),
+              updatedAt: nowUtc,
+            ),
+          ],
+        );
+
+        if (casCommitted) {
+          claimedTicket = nextTicket;
+          targetCanonicalPath = inspection.canonicalFilePath;
+          targetResolvedPath = inspection.resolvedFilePath;
+          targetDiskPath =
+              inspection.resolvedFilePath ?? inspection.canonicalFilePath;
+          wasAlreadyAbsent =
+              inspection.entityType == FileSystemEntityType.notFound;
+          break;
+        }
+      }
+
+      if (claimedTicket == null ||
+          targetDiskPath == null ||
+          targetCanonicalPath == null) {
+        return EvidenceGcExecutionResult(
+          status: EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+          ticketId: trimmedTicketId,
+          reason: 'Exceeded CAS retry attempts claiming GC ticket under contention.',
+        );
+      }
+
+      // -----------------------------------------------------------------------
+      // Test seam after SQLite claim and immediately before physical unlink.
+      // -----------------------------------------------------------------------
+      if (onPreUnlinkForTest != null) {
+        await onPreUnlinkForTest(claimedTicket);
+      }
+
+      // Defense-in-depth reference re-check before physical unlink.
+      final preUnlinkRefs = await _countReferencesAcrossPathVariants(
+        draftStore: draftStore,
+        ticket: claimedTicket,
+        canonicalFilePath: targetCanonicalPath,
+        resolvedFilePath: targetResolvedPath,
+      );
+      if (preUnlinkRefs > 0) {
+        await _revertTicketToPendingBestEffort(
+          metadataStore: metadataStore,
+          ticketId: trimmedTicketId,
+        );
+        return EvidenceGcExecutionResult(
+          status: EvidenceGcExecutionStatus.preservedReferenced,
+          ticketId: trimmedTicketId,
+          filePath: targetCanonicalPath,
+          referenceCount: preUnlinkRefs,
+          reason:
+              'Preserved because $preUnlinkRefs draft reference(s) detected immediately before unlink.',
+        );
+      }
+
+      // -----------------------------------------------------------------------
+      // Physical disk unlink (`T_unlink`).
+      // -----------------------------------------------------------------------
+      if (!wasAlreadyAbsent) {
+        try {
+          if (unlinkFileOverrideForTest != null) {
+            await unlinkFileOverrideForTest(targetDiskPath);
+          } else {
+            File(targetDiskPath).deleteSync();
+          }
+        } on PathNotFoundException {
+          wasAlreadyAbsent = true;
+        } catch (e) {
+          await _revertTicketToPendingBestEffort(
+            metadataStore: metadataStore,
+            ticketId: trimmedTicketId,
+          );
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.deletionFailed,
+            ticketId: trimmedTicketId,
+            filePath: targetCanonicalPath,
+            reason: 'Physical unlink failed; ticket reverted to pending: $e',
+          );
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Test seam between physical unlink and L3 atomic finalization/retirement.
+      // -----------------------------------------------------------------------
+      if (onAfterUnlinkBeforeFinalizeForTest != null) {
+        await onAfterUnlinkBeforeFinalizeForTest(claimedTicket);
+      }
+
+      // -----------------------------------------------------------------------
+      // L3 (`T_finalize`): Atomic single-transaction SQLite CAS removing the
+      //     active ticket from `pending_evidence_gc_v1` AND appending the
+      //     permanent identity into `retired_evidence_paths_v1`.
+      //     Never drops the active ticket if retirement cannot be persisted.
+      // -----------------------------------------------------------------------
+      for (var finAttempt = 0; finAttempt < 8; finAttempt++) {
+        final rawPending = await metadataStore.readMetadata(
+          EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+        );
+        final rawRetired = await metadataStore.readMetadata(
+          EvidenceGcMetadataKeys.retiredEvidencePathsV1,
+        );
+        final latestPending = PendingEvidenceGcV1.parseOrEmpty(rawPending);
+        final latestRetired = RetiredEvidencePathsV1.parseOrEmpty(rawRetired);
+
+        final currentTicket = latestPending.findByTicketId(trimmedTicketId);
+        if (currentTicket == null) {
+          final alreadyRetired = latestRetired.matchesIdentity(
+            claimedTicket.pathIdentity,
+          );
+          return EvidenceGcExecutionResult(
+            status: wasAlreadyAbsent
+                ? EvidenceGcExecutionStatus.alreadyAbsent
+                : EvidenceGcExecutionStatus.deleted,
+            ticketId: trimmedTicketId,
+            filePath: targetCanonicalPath,
+            retired: alreadyRetired,
+          );
+        }
+
+        final nowUtc = _clock().toUtc();
+        final retiredEntry = RetiredEvidencePathEntry(
+          confinedRelativePath: currentTicket.confinedRelativePath,
+          canonicalAbsolutePath: currentTicket.canonicalAbsolutePath,
+          resolvedAbsolutePath: targetResolvedPath == null
+              ? currentTicket.resolvedAbsolutePath
+              : EvidencePathNormalizer.canonicalizeLexicalPath(
+                  targetResolvedPath,
+                ),
+          retiredAtUtc: nowUtc,
+          sourceTicketId: currentTicket.ticketId,
+          sourceDraftId: currentTicket.sourceDraftId,
+        );
+
+        // Final non-evicting capacity safety gate: NEVER evict historical
+        // retired entries and NEVER drop the active ticket if capacity is full.
+        if (!EvidenceGcCapacityEvaluator.canAppendRetiredEntry(
+          retired: latestRetired,
+          entry: retiredEntry,
+          policy: ledgerPolicy,
+        )) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.deferredCapacityBlocked,
+            ticketId: trimmedTicketId,
+            filePath: targetCanonicalPath,
+            retired: false,
+            reason: 'Cannot append retired identity without exceeding ledger capacity; active ticket retained blocking.',
+          );
+        }
+
+        final nextPending = latestPending.removeTicket(trimmedTicketId);
+        final nextRetired = latestRetired.appendIfAbsent(retiredEntry);
+        final finalized = await metadataStore.compareAndSwapMetadataBatch(
+          expectedValues: {
+            EvidenceGcMetadataKeys.pendingEvidenceGcV1: rawPending,
+            EvidenceGcMetadataKeys.retiredEvidencePathsV1: rawRetired,
+          },
+          mutations: [
+            MetadataMutation.upsert(
+              key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+              value: nextPending.toJsonString(),
+              updatedAt: nowUtc,
+            ),
+            MetadataMutation.upsert(
+              key: EvidenceGcMetadataKeys.retiredEvidencePathsV1,
+              value: nextRetired.toJsonString(),
+              updatedAt: nowUtc,
+            ),
+          ],
+        );
+
+        if (finalized) {
+          return EvidenceGcExecutionResult(
+            status: wasAlreadyAbsent
+                ? EvidenceGcExecutionStatus.alreadyAbsent
+                : EvidenceGcExecutionStatus.deleted,
+            ticketId: trimmedTicketId,
+            filePath: targetCanonicalPath,
+            retired: true,
+          );
+        }
+      }
+
+      return EvidenceGcExecutionResult(
+        status: EvidenceGcExecutionStatus.deletionFailed,
+        ticketId: trimmedTicketId,
+        filePath: targetCanonicalPath,
+        retired: false,
+        reason: 'Failed finalizing GC ticket after contention; active ticket retained blocking.',
+      );
+    } catch (e) {
+      return EvidenceGcExecutionResult(
+        status: EvidenceGcExecutionStatus.deletionFailed,
+        ticketId: trimmedTicketId,
+        reason: 'Unexpected error in executeCommittedGcTicket: $e',
+      );
+    } finally {
+      _inFlightTicketIds.remove(trimmedTicketId);
+    }
+  }
+
+  Future<void> _revertTicketToPendingBestEffort({
+    required LocalMetadataStore metadataStore,
+    required String ticketId,
+  }) async {
+    try {
+      for (var attempt = 0; attempt < 4; attempt++) {
+        final rawPending = await metadataStore.readMetadata(
+          EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+        );
+        final pendingGc = PendingEvidenceGcV1.parseOrEmpty(rawPending);
+        final current = pendingGc.findByTicketId(ticketId);
+        if (current == null ||
+            current.status != EvidenceGcTicketStatus.unlinkingInProgress) {
+          return;
+        }
+        final reverted = pendingGc.replaceTicket(
+          current.copyWith(
+            status: EvidenceGcTicketStatus.tombstonedPendingUnlink,
+          ),
+        );
+        final committed = await metadataStore.compareAndSwapMetadataBatch(
+          expectedValues: {
+            EvidenceGcMetadataKeys.pendingEvidenceGcV1: rawPending,
+          },
+          mutations: [
+            MetadataMutation.upsert(
+              key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+              value: reverted.toJsonString(),
+              updatedAt: _clock().toUtc(),
+            ),
+          ],
+        );
+        if (committed) return;
+      }
+    } catch (_) {
+      // Leave ticket durable in pending_evidence_gc_v1 (fail closed).
+    }
+  }
+}
+
+/// Production disk-backed [EvidenceWriterIntegrityValidator] bound to a
+/// [DefaultLocalEvidenceFileStore] (`C1-I13`, `R44-05`).
+final class FileBackedEvidenceWriterIntegrityValidator
+    implements EvidenceWriterIntegrityValidator {
+  FileBackedEvidenceWriterIntegrityValidator({required this.fileStore});
+
+  final DefaultLocalEvidenceFileStore fileStore;
+
+  @override
+  Future<EvidencePathIdentity?> inspectManagedPathForGc(String filePath) {
+    return fileStore.inspectManagedPathForGc(filePath);
+  }
+
+  @override
+  Future<EvidenceWriterValidationResult> validateDraftEvidenceForWrite(
+    LocalAssessmentDraft draft,
+  ) async {
+    EvidencePathIdentity? originalId;
+    EvidencePathIdentity? canonicalId;
+
+    final rawOriginal = draft.localPhotoPath?.trim();
+    if (rawOriginal != null && rawOriginal.isNotEmpty) {
+      final origValidation = await _validateSingleFile(
+        rawPath: rawOriginal,
+        expectedSha256: null,
+      );
+      if (!origValidation.isValid) {
+        return origValidation;
+      }
+      originalId = origValidation.originalIdentity;
+    }
+
+    final rawCanonical = draft.localCompressedPhotoPath?.trim();
+    if (rawCanonical != null && rawCanonical.isNotEmpty) {
+      if (!isValidSha256Hex(draft.sha256Checksum)) {
+        return const EvidenceWriterValidationResult.invalid(
+          failureCode: LocalEvidenceReferenceInvalidCode.evidenceSha256Mismatch,
+          reason: 'Canonical snapshot path requires a valid 64-character lowercase SHA-256 checksum.',
+        );
+      }
+      final canonValidation = await _validateSingleFile(
+        rawPath: rawCanonical,
+        expectedSha256: draft.sha256Checksum,
+      );
+      if (!canonValidation.isValid) {
+        return canonValidation;
+      }
+      canonicalId = canonValidation.originalIdentity;
+    }
+
+    return EvidenceWriterValidationResult.valid(
+      originalIdentity: originalId,
+      canonicalIdentity: canonicalId,
+    );
+  }
+
+  Future<EvidenceWriterValidationResult> _validateSingleFile({
+    required String rawPath,
+    required String? expectedSha256,
+  }) async {
+    final inspection = await fileStore._inspectConfinedPath(rawPath);
+    if (!inspection.inBounds || inspection.isSymlinkEscape) {
+      return EvidenceWriterValidationResult.invalid(
+        failureCode:
+            LocalEvidenceReferenceInvalidCode.evidencePathOutOfBoundsOrSymlink,
+        reason: inspection.errorReason ?? 'Evidence path rejected due to directory confinement or symlink policy.',
+      );
+    }
+    if (inspection.entityType == FileSystemEntityType.notFound) {
+      return const EvidenceWriterValidationResult.invalid(
+        failureCode:
+            LocalEvidenceReferenceInvalidCode.evidenceFileMissingOnDisk,
+        reason: 'Referenced evidence file does not exist on disk.',
+      );
+    }
+    if (inspection.entityType != FileSystemEntityType.file ||
+        inspection.resolvedFilePath == null) {
+      return EvidenceWriterValidationResult.invalid(
+        failureCode:
+            LocalEvidenceReferenceInvalidCode.evidencePathOutOfBoundsOrSymlink,
+        reason:
+            inspection.errorReason ??
+            'Referenced evidence target is not a regular file.',
+      );
+    }
+
+    final file = File(inspection.resolvedFilePath!);
+    final List<int> bytes;
+    try {
+      final length = file.lengthSync();
+      if (length <= 0 || length > AssessmentEvidenceStorage.maxFileSizeBytes) {
+        return EvidenceWriterValidationResult.invalid(
+          failureCode: LocalEvidenceReferenceInvalidCode.evidenceFileCorrupted,
+          reason: 'Evidence file byte length $length is outside (0, 10 MiB].',
+        );
+      }
+      bytes = file.readAsBytesSync();
+    } on FileSystemException catch (e) {
+      return EvidenceWriterValidationResult.invalid(
+        failureCode: LocalEvidenceReferenceInvalidCode.evidenceFileCorrupted,
+        reason: 'Unable to read referenced evidence file: ${e.message}',
+      );
+    }
+
+    final InspectedEvidenceBytes inspected;
+    try {
+      inspected = inspectAndValidateEvidenceBytes(bytes);
+    } on CanonicalEvidenceValidationException catch (e) {
+      return EvidenceWriterValidationResult.invalid(
+        failureCode: LocalEvidenceReferenceInvalidCode.evidenceFileCorrupted,
+        reason: e.message,
+      );
+    }
+
+    if (expectedSha256 != null && inspected.sha256Checksum != expectedSha256) {
+      return const EvidenceWriterValidationResult.invalid(
+        failureCode: LocalEvidenceReferenceInvalidCode.evidenceSha256Mismatch,
+        reason: 'On-disk canonical evidence bytes do not match draft.sha256Checksum.',
+      );
+    }
+
+    final identity = await fileStore.inspectManagedPathForGc(rawPath);
+    if (identity == null) {
+      return const EvidenceWriterValidationResult.invalid(
+        failureCode:
+            LocalEvidenceReferenceInvalidCode.evidencePathOutOfBoundsOrSymlink,
+        reason: 'Evidence path could not be confined inside draft_evidence/.',
+      );
+    }
+    return EvidenceWriterValidationResult.valid(originalIdentity: identity);
   }
 }

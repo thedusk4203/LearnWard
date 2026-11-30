@@ -19,4 +19,9 @@ abstract interface class FamilyRepository {
 
   /// Retrieves the current user's membership for a specific family, or `null`.
   Future<FamilyMembership?> getMyMembership(FamilyId familyId);
+
+  /// Calls the frozen read-only `public.export_family_data_json(p_family_id)`
+  /// server RPC and validates `export_version == 1` and `family.id == familyId`
+  /// (`docs/27 §6.3`, `AUDIT-4C1-05`).
+  Future<Map<String, dynamic>> exportFamilyDataJson(FamilyId familyId);
 }
