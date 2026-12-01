@@ -380,6 +380,8 @@ final class GcRuntimeSession {
     final raf = lockFile.openSync(mode: FileMode.write);
     try {
       raf.lockSync(FileLock.exclusive);
+      raf.writeStringSync('$bootId\n');
+      raf.flushSync();
     } catch (_) {
       try {
         raf.closeSync();
@@ -1735,6 +1737,26 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
           referenceCount: preUnlinkRefs,
           reason:
               'Preserved because $preUnlinkRefs draft reference(s) detected immediately before unlink.',
+        );
+      }
+
+      // Final synchronous authorization/scope barrier (`R46-03`): re-evaluate
+      // `preUnlinkAuthorizedGuard` AFTER `_verifyOwnClaimFenceInSqlite()` and
+      // `_countReferencesAcrossPathVariants()` with ZERO intervening `await`
+      // before physical disk unlink.
+      if (preUnlinkAuthorizedGuard != null && !preUnlinkAuthorizedGuard()) {
+        await _revertTicketToPendingIfOwned(
+          metadataStore: metadataStore,
+          ticketId: trimmedTicketId,
+          expectedLeaseToken: myLeaseToken,
+          expectedFencingEpoch: myFencingEpoch,
+        );
+        finalizedOrReverted = true;
+        return EvidenceGcExecutionResult(
+          status: EvidenceGcExecutionStatus.deferredScopeInvalidated,
+          ticketId: trimmedTicketId,
+          filePath: targetCanonicalPath,
+          reason: 'Authorization/scope invalidated during async pre-unlink checks immediately before physical unlink; ticket reverted and file preserved.',
         );
       }
 

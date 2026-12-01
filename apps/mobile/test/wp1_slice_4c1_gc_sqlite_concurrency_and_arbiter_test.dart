@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -38,6 +39,316 @@ void _ensureSqliteInitialized() {
       }
     }
   }
+}
+
+String _resolveDartExecutable() {
+  final exeName = Platform.isWindows ? 'dart.exe' : 'dart';
+  var dir = File(Platform.resolvedExecutable).parent;
+  for (var i = 0; i < 6; i++) {
+    final candidate = File(
+      p.join(dir.path, 'cache', 'dart-sdk', 'bin', exeName),
+    );
+    if (candidate.existsSync()) return candidate.path;
+    final direct = File(p.join(dir.path, 'dart-sdk', 'bin', exeName));
+    if (direct.existsSync()) return direct.path;
+    if (dir.parent.path == dir.path) break;
+    dir = dir.parent;
+  }
+  final sep = Platform.isWindows ? ';' : ':';
+  for (final entry in (Platform.environment['PATH'] ?? '').split(sep)) {
+    if (entry.trim().isEmpty) continue;
+    final direct = File(p.join(entry, exeName));
+    if (direct.existsSync()) return direct.path;
+    if (Platform.isWindows) {
+      final sdkCandidate = File(
+        p.join(entry, 'cache', 'dart-sdk', 'bin', 'dart.exe'),
+      );
+      if (sdkCandidate.existsSync()) return sdkCandidate.path;
+    }
+  }
+  return exeName;
+}
+
+/// Delegating [LocalDraftStore] wrapper for deterministic async interception
+/// during `countDraftReferencesToFile` (`R46-03`).
+final class _InterceptingLocalDraftStore implements LocalDraftStore {
+  _InterceptingLocalDraftStore(
+    this._delegate, {
+    this.onCountDraftReferencesToFile,
+  });
+
+  final LocalDraftStore _delegate;
+  final Future<void> Function(String filePath)? onCountDraftReferencesToFile;
+
+  @override
+  bool get isEvidenceGcWriterFenceReady =>
+      _delegate.isEvidenceGcWriterFenceReady;
+
+  @override
+  Future<int> countDraftReferencesToFile(String filePath) async {
+    final count = await _delegate.countDraftReferencesToFile(filePath);
+    if (onCountDraftReferencesToFile != null) {
+      await onCountDraftReferencesToFile!(filePath);
+    }
+    return count;
+  }
+
+  @override
+  Future<void> saveLocalDraft(LocalAssessmentDraft draft) =>
+      _delegate.saveLocalDraft(draft);
+
+  @override
+  Future<LocalAssessmentDraft?> getLocalDraft(String localDraftId) =>
+      _delegate.getLocalDraft(localDraftId);
+
+  @override
+  Future<List<LocalAssessmentDraft>> listLocalDrafts(ChildId childId) =>
+      _delegate.listLocalDrafts(childId);
+
+  @override
+  Future<List<LocalAssessmentDraft>> listLocalDraftsForFamily({
+    required String familyId,
+  }) => _delegate.listLocalDraftsForFamily(familyId: familyId);
+
+  @override
+  Future<DraftAbandonmentOutcome> abandonDraftAtomicallyWithGc({
+    required String localDraftId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required LocalAssessmentDraft expectedDraft,
+    required DraftAbandonmentReason reason,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) => _delegate.abandonDraftAtomicallyWithGc(
+    localDraftId: localDraftId,
+    verifiedFamilyId: verifiedFamilyId,
+    authenticatedActorId: authenticatedActorId,
+    expectedDraft: expectedDraft,
+    reason: reason,
+    commitFenceEpoch: commitFenceEpoch,
+    now: now,
+    preCommitGuard: preCommitGuard,
+    onBeforePreCommitGuard: onBeforePreCommitGuard,
+    onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
+  );
+
+  @override
+  Future<void> deleteLocalDraft(String localDraftId) =>
+      _delegate.deleteLocalDraft(localDraftId);
+
+  @override
+  Future<DraftDeletionOutcome> deleteDraftSafely({
+    required String localDraftId,
+    required LocalAssessmentDraft expectedDraft,
+    DateTime? now,
+  }) => _delegate.deleteDraftSafely(
+    localDraftId: localDraftId,
+    expectedDraft: expectedDraft,
+    now: now,
+  );
+
+  @override
+  Future<bool> hasDraftReferenceToFile(String filePath) =>
+      _delegate.hasDraftReferenceToFile(filePath);
+
+  @override
+  Future<DraftCasResult> registerOrUpdateDraftIfUnchanged({
+    required LocalAssessmentDraft? expected,
+    required LocalAssessmentDraft desired,
+    DateTime? now,
+  }) => _delegate.registerOrUpdateDraftIfUnchanged(
+    expected: expected,
+    desired: desired,
+    now: now,
+  );
+
+  @override
+  Future<DraftCasResult> acquireDraftClaim({
+    required String localDraftId,
+    required String actorUserId,
+    required String familyId,
+    required String childId,
+    required Duration leaseDuration,
+    DateTime? now,
+    String? overrideLeaseToken,
+    bool ignoreRetryBackoff = false,
+  }) => _delegate.acquireDraftClaim(
+    localDraftId: localDraftId,
+    actorUserId: actorUserId,
+    familyId: familyId,
+    childId: childId,
+    leaseDuration: leaseDuration,
+    now: now,
+    overrideLeaseToken: overrideLeaseToken,
+    ignoreRetryBackoff: ignoreRetryBackoff,
+  );
+
+  @override
+  Future<DraftCasResult> resumeDraftClaimAfterExpiry({
+    required String localDraftId,
+    required String actorUserId,
+    required String familyId,
+    required String childId,
+    required Duration leaseDuration,
+    required DateTime now,
+    String? overrideLeaseToken,
+    bool ignoreRetryBackoff = false,
+  }) => _delegate.resumeDraftClaimAfterExpiry(
+    localDraftId: localDraftId,
+    actorUserId: actorUserId,
+    familyId: familyId,
+    childId: childId,
+    leaseDuration: leaseDuration,
+    now: now,
+    overrideLeaseToken: overrideLeaseToken,
+    ignoreRetryBackoff: ignoreRetryBackoff,
+  );
+
+  @override
+  Future<DraftCasResult> markDraftStageAndDispatch({
+    required String localDraftId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    required DraftSubmissionStatus targetStage,
+    required DateTime now,
+  }) => _delegate.markDraftStageAndDispatch(
+    localDraftId: localDraftId,
+    leaseToken: leaseToken,
+    authenticatedActorId: authenticatedActorId,
+    targetStage: targetStage,
+    now: now,
+  );
+
+  @override
+  Future<DraftCasResult> persistServerAssessmentId({
+    required String localDraftId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    required String serverAssessmentId,
+    required DateTime now,
+  }) => _delegate.persistServerAssessmentId(
+    localDraftId: localDraftId,
+    leaseToken: leaseToken,
+    authenticatedActorId: authenticatedActorId,
+    serverAssessmentId: serverAssessmentId,
+    now: now,
+  );
+
+  @override
+  Future<DraftCasResult> persistServerEvidenceId({
+    required String localDraftId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    required String serverEvidenceId,
+    required String expectedEvidenceId,
+    required String expectedSha256Checksum,
+    required DateTime now,
+  }) => _delegate.persistServerEvidenceId(
+    localDraftId: localDraftId,
+    leaseToken: leaseToken,
+    authenticatedActorId: authenticatedActorId,
+    serverEvidenceId: serverEvidenceId,
+    expectedEvidenceId: expectedEvidenceId,
+    expectedSha256Checksum: expectedSha256Checksum,
+    now: now,
+  );
+
+  @override
+  Future<DraftCasResult> scheduleDraftRetry({
+    required String localDraftId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    required DateTime nextAttemptAt,
+    required String recoveryCode,
+    required String errorMessage,
+    DateTime? now,
+  }) => _delegate.scheduleDraftRetry(
+    localDraftId: localDraftId,
+    leaseToken: leaseToken,
+    authenticatedActorId: authenticatedActorId,
+    nextAttemptAt: nextAttemptAt,
+    recoveryCode: recoveryCode,
+    errorMessage: errorMessage,
+    now: now,
+  );
+
+  @override
+  Future<DraftCasResult> quarantineDraftOutcome({
+    required String localDraftId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    required String recoveryCode,
+    required String errorMessage,
+    DateTime? now,
+  }) => _delegate.quarantineDraftOutcome(
+    localDraftId: localDraftId,
+    leaseToken: leaseToken,
+    authenticatedActorId: authenticatedActorId,
+    recoveryCode: recoveryCode,
+    errorMessage: errorMessage,
+    now: now,
+  );
+
+  @override
+  Future<DraftCasResult> completeDraftSubmission({
+    required String localDraftId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    required String serverAssessmentId,
+    required DateTime now,
+    String? serverEvidenceId,
+  }) => _delegate.completeDraftSubmission(
+    localDraftId: localDraftId,
+    leaseToken: leaseToken,
+    authenticatedActorId: authenticatedActorId,
+    serverAssessmentId: serverAssessmentId,
+    now: now,
+    serverEvidenceId: serverEvidenceId,
+  );
+
+  @override
+  Future<DraftCasResult> releaseDraftClaim({
+    required String localDraftId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    DateTime? now,
+  }) => _delegate.releaseDraftClaim(
+    localDraftId: localDraftId,
+    leaseToken: leaseToken,
+    authenticatedActorId: authenticatedActorId,
+    now: now,
+  );
+
+  @override
+  Future<DraftCasResult> pauseMismatchedActorDraft({
+    required String localDraftId,
+    required String familyId,
+    required String authenticatedActorId,
+    String? mismatchReason,
+    DateTime? now,
+  }) => _delegate.pauseMismatchedActorDraft(
+    localDraftId: localDraftId,
+    familyId: familyId,
+    authenticatedActorId: authenticatedActorId,
+    mismatchReason: mismatchReason,
+    now: now,
+  );
+
+  @override
+  Future<DraftCasResult> resumeOriginalActorDraft({
+    required String localDraftId,
+    required String familyId,
+    required String authenticatedActorId,
+    DateTime? now,
+  }) => _delegate.resumeOriginalActorDraft(
+    localDraftId: localDraftId,
+    familyId: familyId,
+    authenticatedActorId: authenticatedActorId,
+    now: now,
+  );
 }
 
 /// Minimal valid JPEG bytes (starts with FF D8 FF E0).
@@ -1523,6 +1834,7 @@ void main() {
     >
     bootParentMode({
       AppDatabase? overrideDb,
+      LocalDraftStore? overrideDraftStore,
       DefaultLocalEvidenceFileStore? overrideFileStore,
       String actorUserId = 'adult-a',
       String sessionGeneration = 'adult-a:1',
@@ -1531,6 +1843,7 @@ void main() {
       DateTime Function()? clockOverride,
     }) async {
       final effectiveDb = overrideDb ?? db;
+      final effectiveDraftStore = overrideDraftStore ?? effectiveDb;
       final effectiveFileStore = overrideFileStore ?? fileStore;
       final effectiveClock = clockOverride ?? () => nowUtc;
       final activeFam = initialFamily ?? familyA;
@@ -1579,7 +1892,7 @@ void main() {
           }),
           localEvidenceFileStoreProvider.overrideWithValue(effectiveFileStore),
           localMetadataStoreProvider.overrideWithValue(effectiveDb),
-          localDraftStoreProvider.overrideWithValue(effectiveDb),
+          localDraftStoreProvider.overrideWithValue(effectiveDraftStore),
           pendingRewardCommandStoreProvider.overrideWithValue(effectiveDb),
           authSessionPortProvider.overrideWithValue(authPort),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
@@ -2594,6 +2907,294 @@ void main() {
         ).matchesIdentity(EvidencePathNormalizer.normalize(famAPhoto2)),
         isTrue,
       );
+    });
+
+    test('R46-03: final synchronous pre-unlink guard blocks physical unlink when scope invalidates DURING async reference re-check after earlier guard passed', () async {
+      var inPostClaimPhase = false;
+      var invalidatedDuringRefRecheck = false;
+      late ({
+        ProviderContainer container,
+        SessionLifecycleController controller,
+        FakeAuthSessionPort authPort,
+        void Function(ContainmentVerificationOutcome outcome) setVerifyOutcome,
+        void Function() refreshAuthState,
+      })
+      h;
+
+      final interceptingDraftStore = _InterceptingLocalDraftStore(
+        db,
+        onCountDraftReferencesToFile: (_) async {
+          if (inPostClaimPhase && !invalidatedDuringRefRecheck) {
+            // Fires INSIDE `_countReferencesAcrossPathVariants()` AFTER the
+            // earlier `preUnlinkAuthorizedGuard()` AND `_verifyOwnClaimFenceInSqlite()`
+            // have already passed!
+            invalidatedDuringRefRecheck = true;
+            h.authPort.signOut();
+            h.refreshAuthState();
+            h.controller.applyContainmentInvalidation(
+              targetStatus: ColdStartContainmentStatus.unauthenticated,
+              reason: 'r46_03_invalidated_during_async_ref_recheck',
+            );
+          }
+        },
+      );
+
+      h = await bootParentMode(overrideDraftStore: interceptingDraftStore);
+      addTearDown(h.container.dispose);
+
+      final photoPath = await fileStore.saveDurableEvidence(
+        localDraftId: 'd-r4603-ref-race',
+        bytes: _jpegBytes(121),
+        mediaType: 'image/jpeg',
+      );
+      await db.saveLocalDraft(
+        _buildDraft(
+          id: 'd-r4603-ref-race',
+          nowUtc: nowUtc,
+          localPhotoPath: photoPath,
+        ),
+      );
+      final abandoned = await db.abandonDraftAtomicallyWithGc(
+        localDraftId: 'd-r4603-ref-race',
+        verifiedFamilyId: 'fam-a',
+        authenticatedActorId: 'adult-a',
+        expectedDraft: (await db.getLocalDraft('d-r4603-ref-race'))!,
+        reason: DraftAbandonmentReason.editableDraftByOriginalActor,
+        commitFenceEpoch: 1,
+        now: nowUtc,
+      );
+      final ticketId = abandoned.mintedTicketIds.single;
+
+      // Run sweep: `onPreUnlinkForTest` leaves scope VALID so the earlier guard
+      // and `_verifyOwnClaimFenceInSqlite()` BOTH pass; invalidation then fires
+      // specifically during `_countReferencesAcrossPathVariants()`!
+      final abortedSweep = await h.controller.runPendingEvidenceGcSweep(
+        onPreUnlinkForTest: (_) async {
+          inPostClaimPhase = true;
+        },
+      );
+
+      expect(invalidatedDuringRefRecheck, isTrue);
+      expect(
+        abortedSweep.gateStatus,
+        equals(GcSweepGateStatus.abortedMidSweepScopeInvalidated),
+      );
+      expect(abortedSweep.deferredScopeInvalidatedCount, equals(1));
+      expect(abortedSweep.deletedCount, equals(0));
+      // Zero unlink: file MUST remain intact on disk!
+      expect(File(photoPath).existsSync(), isTrue);
+
+      // Ticket MUST be reverted cleanly via ownership-fenced SQLite CAS and
+      // remain durable & blocking in `pending_evidence_gc_v1`.
+      final pendingAfterAbort = PendingEvidenceGcV1.parseOrEmpty(
+        await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+      ).findByTicketId(ticketId);
+      expect(pendingAfterAbort, isNotNull);
+      expect(
+        pendingAfterAbort!.status,
+        equals(EvidenceGcTicketStatus.tombstonedPendingUnlink),
+      );
+      expect(pendingAfterAbort.claimOwnerWorkerId, isNull);
+      expect(pendingAfterAbort.claimFencingEpoch, equals(1));
+
+      // Subsequent genuinely authorized session recovers & unlinks cleanly!
+      inPostClaimPhase = false;
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-a',
+          sessionGeneration: 'adult-a:2',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      await h.controller.rehydrate();
+
+      final recoveredSweep = await h.controller.runPendingEvidenceGcSweep();
+      expect(recoveredSweep.gateStatus, equals(GcSweepGateStatus.executed));
+      expect(recoveredSweep.deletedCount, equals(1));
+      expect(File(photoPath).existsSync(), isFalse);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+        ).tickets,
+        isEmpty,
+      );
+      expect(
+        RetiredEvidencePathsV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.retiredEvidencePathsV1),
+        ).matchesIdentity(EvidencePathNormalizer.normalize(photoPath)),
+        isTrue,
+      );
+    });
+
+    test('R46-01 (two-OS-process): real child OS process exclusive file lock blocks takeover even past lease expiry, and OS SIGKILL unlocks safe recovery', () async {
+      const externalBootId = 'boot-r4601-external-os-proc';
+      final locksDir = Directory(p.join(tempDir.path, 'gc_runtime_locks'))
+        ..createSync(recursive: true);
+      final lockFile = File(p.join(locksDir.path, 'boot_$externalBootId.lock'));
+
+      // Standalone Dart helper script run in a genuine second OS process that
+      // acquires an exclusive OS kernel lock on `lockFile` and holds it until killed.
+      final helperScript = File(p.join(tempDir.path, 'os_lock_holder.dart'))
+        ..writeAsStringSync('''
+import 'dart:async';
+import 'dart:io';
+
+Future<void> main(List<String> args) async {
+  final file = File(args.first);
+  file.parent.createSync(recursive: true);
+  final raf = file.openSync(mode: FileMode.write);
+  raf.lockSync(FileLock.exclusive);
+  raf.writeStringSync('locked\\n');
+  raf.flushSync();
+  stdout.writeln('LOCKED');
+  await stdout.flush();
+  // Keep isolate event loop alive indefinitely until parent kills process.
+  Timer.periodic(const Duration(seconds: 30), (_) {});
+}
+''');
+
+      final dartExecutable = _resolveDartExecutable();
+      final childProc = await Process.start(dartExecutable, [
+        helperScript.path,
+        lockFile.path,
+      ]);
+      var childExited = false;
+      addTearDown(() async {
+        if (!childExited) {
+          childProc.kill(ProcessSignal.sigkill);
+          await childProc.exitCode;
+          childExited = true;
+        }
+      });
+
+      final lockedCompleter = Completer<void>();
+      final stdoutSub = childProc.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((line) {
+            if (line.trim() == 'LOCKED' && !lockedCompleter.isCompleted) {
+              lockedCompleter.complete();
+            }
+          });
+      addTearDown(stdoutSub.cancel);
+      await lockedCompleter.future.timeout(const Duration(seconds: 15));
+
+      // Seed an active `unlinking_in_progress` ticket owned by the external OS process.
+      final targetPath = await fileStore.saveDurableEvidence(
+        localDraftId: 'd-r4601-os-proc',
+        bytes: _jpegBytes(122),
+        mediaType: 'image/jpeg',
+      );
+      final targetId = (await fileStore.inspectManagedPathForGc(targetPath))!;
+      final externalTicket = EvidenceGcTicketV1(
+        ticketId: 't-r4601-os-proc',
+        confinedRelativePath: targetId.confinedRelativePath!,
+        canonicalAbsolutePath: targetId.canonicalAbsolutePath,
+        resolvedAbsolutePath: targetId.resolvedAbsolutePath,
+        sourceDraftId: 'd-r4601-os-proc',
+        sourceFamilyId: 'fam-a',
+        abandonedByActorUserId: 'adult-a',
+        commitFenceEpoch: 1,
+        abandonmentAuditId: 'audit-os-proc',
+        status: EvidenceGcTicketStatus.unlinkingInProgress,
+        retirementSlotReserved: true,
+        createdAtUtc: nowUtc,
+        attemptCount: 1,
+        lastAttemptAtUtc: nowUtc,
+        claimOwnerWorkerId: 'gcw_${externalBootId}_1',
+        claimProcessBootId: externalBootId,
+        claimLeaseToken: 'gcl_external_os_proc',
+        claimFencingEpoch: 1,
+        claimExpiresAtUtc: nowUtc.add(const Duration(minutes: 5)),
+      );
+      await db.writeMetadata(
+        key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+        value: PendingEvidenceGcV1(tickets: [externalTicket]).toJsonString(),
+        updatedAt: nowUtc,
+      );
+
+      var mutableNow = nowUtc;
+      final observerSession = GcRuntimeSession.createForSimulatedProcess(
+        bootId: 'boot-r4601-observer-os-proc',
+      );
+      addTearDown(observerSession.disposeForSimulatedProcessExit);
+      final observerStore = DefaultLocalEvidenceFileStore(
+        baseDirectory: tempDir,
+        clock: () => mutableNow,
+        gcRuntimeSession: observerSession,
+      );
+
+      // 1. While external OS process is ALIVE holding the real OS kernel lock:
+      //    probeDeadBootProcess MUST observe `liveExternalProcessLockHeld`!
+      expect(
+        observerSession.probeDeadBootProcess(
+          ownerBootId: externalBootId,
+          baseDir: tempDir,
+        ),
+        equals(GcDeadBootProbeResult.liveExternalProcessLockHeld),
+      );
+      final blockedWhileLive = await observerStore.executeCommittedGcTicket(
+        ticketId: 't-r4601-os-proc',
+        metadataStore: db,
+        draftStore: db,
+      );
+      expect(
+        blockedWhileLive.status,
+        equals(EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker),
+      );
+      expect(File(targetPath).existsSync(), isTrue);
+
+      // 2. Even if wall-clock advances past durable lease expiry while the
+      //    external OS process STILL holds the OS kernel lock -> STILL blocked!
+      mutableNow = nowUtc.add(const Duration(minutes: 10));
+      final blockedPastLease = await observerStore.executeCommittedGcTicket(
+        ticketId: 't-r4601-os-proc',
+        metadataStore: db,
+        draftStore: db,
+      );
+      expect(
+        blockedPastLease.status,
+        equals(EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker),
+      );
+      expect(File(targetPath).existsSync(), isTrue);
+
+      // 3. Genuinely terminate the external OS process (SIGKILL / TerminateProcess):
+      //    OS kernel immediately releases the exclusive file lock while leaving
+      //    the lockfile on disk unlocked!
+      childProc.kill(ProcessSignal.sigkill);
+      await childProc.exitCode.timeout(const Duration(seconds: 10));
+      childExited = true;
+
+      // Reset clock BEFORE lease expiry to prove OS kernel crash-lock proof alone
+      // enables safe immediate post-crash takeover after genuine OS process death!
+      mutableNow = nowUtc;
+      final recoveredAfterKill = await observerStore.executeCommittedGcTicket(
+        ticketId: 't-r4601-os-proc',
+        metadataStore: db,
+        draftStore: db,
+      );
+      expect(
+        recoveredAfterKill.status,
+        equals(EvidenceGcExecutionStatus.deleted),
+      );
+      expect(recoveredAfterKill.retired, isTrue);
+      expect(File(targetPath).existsSync(), isFalse);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+        ).tickets,
+        isEmpty,
+      );
+      expect(
+        RetiredEvidencePathsV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.retiredEvidencePathsV1),
+        ).matchesIdentity(EvidencePathNormalizer.normalize(targetPath)),
+        isTrue,
+      );
+      // Stale dead-boot lockfile cleaned up after last crashed ticket taken over!
+      expect(lockFile.existsSync(), isFalse);
     });
   });
 }
