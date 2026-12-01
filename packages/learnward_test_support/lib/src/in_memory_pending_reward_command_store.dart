@@ -5,6 +5,9 @@ import 'package:learnward_application/learnward_application.dart';
 /// In-memory implementation of [PendingRewardCommandStore] for fast unit/widget tests.
 final class InMemoryPendingRewardCommandStore
     implements PendingRewardCommandStore {
+  InMemoryPendingRewardCommandStore({this.metadataStore});
+
+  final LocalMetadataStore? metadataStore;
   final Map<String, PendingRewardCommand> _commands = {};
 
   static String _generateLeaseToken() {
@@ -605,5 +608,90 @@ final class InMemoryPendingRewardCommandStore
 
     list.sort((a, b) => a.createdAt.compareTo(b.createdAt));
     return list.take(limit).toList();
+  }
+
+  @override
+  Future<CommandAbandonmentOutcome> abandonCommandAtomically({
+    required String commandId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required PendingRewardCommand expectedCommand,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) async {
+    final effectiveNow = now.toUtc();
+    final current = _commands[commandId];
+    final blocked = evaluateCommandManualAbandonmentPreconditions(
+      commandId: commandId,
+      verifiedFamilyId: verifiedFamilyId,
+      authenticatedActorId: authenticatedActorId,
+      current: current,
+      expectedCommand: expectedCommand,
+    );
+    if (blocked != null) return blocked;
+
+    if (onBeforePreCommitGuard != null) {
+      await onBeforePreCommitGuard();
+    }
+    if (preCommitGuard != null && !preCommitGuard()) {
+      return CommandAbandonmentOutcome(
+        status: AbandonmentStatus.abortedPreCommitGuard,
+        commandId: commandId,
+        reason: 'Command abandonment aborted by preCommitGuard.',
+      );
+    }
+
+    final recheck = evaluateCommandManualAbandonmentPreconditions(
+      commandId: commandId,
+      verifiedFamilyId: verifiedFamilyId,
+      authenticatedActorId: authenticatedActorId,
+      current: _commands[commandId],
+      expectedCommand: expectedCommand,
+    );
+    if (recheck != null) return recheck;
+
+    final removed = _commands.remove(commandId)!;
+    final auditId = _generateLeaseToken();
+    final store = metadataStore;
+    if (store != null) {
+      final nextLog =
+          ManualRecoveryAuditLogV1.parseOrEmpty(
+            await store.readMetadata(
+              EvidenceGcMetadataKeys.lastManualRecoveryAuditV1,
+            ),
+          ).append(
+            ManualRecoveryAuditEntry(
+              auditId: auditId,
+              recordType: 'command',
+              recordId: commandId,
+              familyId: verifiedFamilyId,
+              actorUserId: authenticatedActorId,
+              reason:
+                  removed.recoveryState == CommandRecoveryState.terminalError
+                  ? 'pre_dispatch_terminal_error'
+                  : 'confirmed_committed_local_cache',
+              commitFenceEpoch: commitFenceEpoch,
+              abandonedAtUtc: effectiveNow,
+            ),
+          );
+      await store.writeMetadata(
+        key: EvidenceGcMetadataKeys.lastManualRecoveryAuditV1,
+        value: nextLog.toJsonString(),
+        updatedAt: effectiveNow,
+      );
+    }
+
+    if (onAfterGuardBeforeCommit != null) {
+      await onAfterGuardBeforeCommit();
+    }
+
+    return CommandAbandonmentOutcome(
+      status: AbandonmentStatus.abandoned,
+      commandId: commandId,
+      auditId: auditId,
+    );
   }
 }

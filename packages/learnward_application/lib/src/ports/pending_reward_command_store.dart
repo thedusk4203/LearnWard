@@ -1,4 +1,5 @@
 import 'command_lifecycle_states.dart';
+import 'manual_recovery_models.dart';
 
 /// Operation types for pending reward command journal.
 enum RewardCommandOperation {
@@ -462,5 +463,20 @@ abstract interface class PendingRewardCommandStore {
     required String authenticatedActorId,
     required int limit,
     DateTime? now,
+  });
+
+  /// Atomically abandons an eligible pending reward command under full
+  /// 19-column CAS, family/lease/eligibility guards, Barrier 1/2 fencing, and
+  /// redacted local audit logging (`docs/27 §6.2`, `AUDIT-4C1-02`).
+  Future<CommandAbandonmentOutcome> abandonCommandAtomically({
+    required String commandId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required PendingRewardCommand expectedCommand,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
   });
 }

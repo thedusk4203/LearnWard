@@ -31,8 +31,20 @@ final recoveryDispatcherEnabledProvider = Provider<bool>((ref) {
 });
 
 /// Local Drift database provider.
+///
+/// Wires mandatory disk-backed [FileBackedEvidenceWriterIntegrityValidator]
+/// (`C1-I13`, `R44-05`) so every production SQLite draft write enforces both
+/// active/retired GC tombstones and on-disk evidence integrity validation.
 final databaseProvider = Provider<AppDatabase>((ref) {
-  final database = AppDatabase(driftDatabase(name: 'learnward'));
+  final fileStore = ref.watch(localEvidenceFileStoreProvider);
+  final validator = fileStore is DefaultLocalEvidenceFileStore
+      ? FileBackedEvidenceWriterIntegrityValidator(fileStore: fileStore)
+      : null;
+  final database = AppDatabase(
+    driftDatabase(name: 'learnward'),
+    evidenceIntegrityValidator: validator,
+    requireEvidenceIntegrityValidator: true,
+  );
   ref.onDispose(database.close);
   return database;
 });
@@ -53,7 +65,9 @@ final localMetadataStoreProvider = Provider<LocalMetadataStore>((ref) {
 
 /// In-memory local draft store provider for testing/local demo.
 final inMemoryLocalDraftStoreProvider = Provider<LocalDraftStore>((ref) {
-  return InMemoryLocalDraftStore();
+  return InMemoryLocalDraftStore(
+    metadataStore: ref.watch(inMemoryLocalMetadataStoreProvider),
+  );
 });
 
 /// Local draft store provider.
@@ -72,7 +86,9 @@ final localDraftStoreProvider = Provider<LocalDraftStore>((ref) {
 /// In-memory pending reward command store provider for testing/local demo.
 final inMemoryPendingRewardCommandStoreProvider =
     Provider<PendingRewardCommandStore>((ref) {
-      return InMemoryPendingRewardCommandStore();
+      return InMemoryPendingRewardCommandStore(
+        metadataStore: ref.watch(inMemoryLocalMetadataStoreProvider),
+      );
     });
 
 /// Pending reward command store provider.

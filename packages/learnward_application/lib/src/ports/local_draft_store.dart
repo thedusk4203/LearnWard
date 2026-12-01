@@ -2,6 +2,7 @@ import 'package:learnward_domain/learnward_domain.dart';
 
 import 'canonical_evidence_snapshot.dart';
 import 'command_lifecycle_states.dart';
+import 'manual_recovery_models.dart';
 
 /// Unsent local assessment draft for offline capture, content-integrity, and reliability.
 final class LocalAssessmentDraft {
@@ -542,7 +543,7 @@ final class DraftDeletionOutcome {
 
 /// Thrown when `saveLocalDraft` or `deleteLocalDraft` violates active lease,
 /// frozen snapshot, committed/quarantined state, or immutable identity guards.
-final class DraftWriteConflictException implements Exception {
+base class DraftWriteConflictException implements Exception {
   const DraftWriteConflictException({
     required this.localDraftId,
     required this.code,
@@ -596,6 +597,36 @@ abstract interface class LocalDraftStore {
 
   /// Lists all local drafts for a given child.
   Future<List<LocalAssessmentDraft>> listLocalDrafts(ChildId childId);
+
+  /// Lists all local drafts belonging strictly to [familyId], including drafts
+  /// for archived children (`C1-I02`, `AUDIT-4C1-01`).
+  ///
+  /// Returns an empty list if [familyId] is blank.
+  Future<List<LocalAssessmentDraft>> listLocalDraftsForFamily({
+    required String familyId,
+  });
+
+  /// Whether this draft store enforces full writer-side active/retired GC
+  /// tombstone fencing AND on-disk `EvidenceWriterIntegrityValidator` checks
+  /// required before physical evidence unlinking is permitted (`C1-I13`).
+  bool get isEvidenceGcWriterFenceReady;
+
+  /// Atomically abandons an eligible local draft under full 30-column CAS,
+  /// family/actor/Q1/Q2 eligibility guards, Barrier 1/2 fencing, redacted
+  /// audit logging, and capacity-reserved durable GC ticket minting
+  /// (`docs/27 §6.1`, `C1-I10`–`C1-I14`).
+  Future<DraftAbandonmentOutcome> abandonDraftAtomicallyWithGc({
+    required String localDraftId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required LocalAssessmentDraft expectedDraft,
+    required DraftAbandonmentReason reason,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  });
 
   /// Deletes a local draft after successful server submission when unleased and
   /// unquarantined.

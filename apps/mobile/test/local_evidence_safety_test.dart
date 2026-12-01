@@ -70,6 +70,39 @@ class FailingLocalDraftStore implements LocalDraftStore {
       inner.listLocalDrafts(childId);
 
   @override
+  bool get isEvidenceGcWriterFenceReady => inner.isEvidenceGcWriterFenceReady;
+
+  @override
+  Future<List<LocalAssessmentDraft>> listLocalDraftsForFamily({
+    required String familyId,
+  }) => inner.listLocalDraftsForFamily(familyId: familyId);
+
+  @override
+  Future<DraftAbandonmentOutcome> abandonDraftAtomicallyWithGc({
+    required String localDraftId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required LocalAssessmentDraft expectedDraft,
+    required DraftAbandonmentReason reason,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) => inner.abandonDraftAtomicallyWithGc(
+    localDraftId: localDraftId,
+    verifiedFamilyId: verifiedFamilyId,
+    authenticatedActorId: authenticatedActorId,
+    expectedDraft: expectedDraft,
+    reason: reason,
+    commitFenceEpoch: commitFenceEpoch,
+    now: now,
+    preCommitGuard: preCommitGuard,
+    onBeforePreCommitGuard: onBeforePreCommitGuard,
+    onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
+  );
+
+  @override
   Future<void> deleteLocalDraft(String localDraftId) =>
       inner.deleteLocalDraft(localDraftId);
 
@@ -343,6 +376,58 @@ final class FailingEvidenceFileStore implements LocalEvidenceFileStore {
       );
     }
     return delegate!.saveEvidence(fileName: fileName, bytes: bytes);
+  }
+
+  @override
+  Future<ConfinedEvidenceExportRead> readConfinedEvidenceForExport(
+    String filePath,
+  ) {
+    if (delegate != null) {
+      return delegate!.readConfinedEvidenceForExport(filePath);
+    }
+    return Future.value(
+      ConfinedEvidenceExportRead.failure(
+        status: ConfinedEvidenceExportReadStatus.ioError,
+        redactedFileName: redactStoragePath(filePath),
+        reason: 'No delegate configured on FailingEvidenceFileStore.',
+      ),
+    );
+  }
+
+  @override
+  Future<EvidenceGcExecutionResult> executeCommittedGcTicket({
+    required String ticketId,
+    required LocalMetadataStore metadataStore,
+    required LocalDraftStore draftStore,
+    EvidenceGcLedgerPolicy ledgerPolicy = const EvidenceGcLedgerPolicy(),
+    String? expectedSourceFamilyId,
+    String? expectedActorUserId,
+    bool Function()? preUnlinkAuthorizedGuard,
+    Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
+    Future<void> Function(EvidenceGcTicketV1 ticket)?
+    onAfterUnlinkBeforeFinalizeForTest,
+    Future<void> Function(String filePath)? unlinkFileOverrideForTest,
+  }) {
+    if (delegate != null) {
+      return delegate!.executeCommittedGcTicket(
+        ticketId: ticketId,
+        metadataStore: metadataStore,
+        draftStore: draftStore,
+        ledgerPolicy: ledgerPolicy,
+        expectedSourceFamilyId: expectedSourceFamilyId,
+        expectedActorUserId: expectedActorUserId,
+        preUnlinkAuthorizedGuard: preUnlinkAuthorizedGuard,
+        onPreUnlinkForTest: onPreUnlinkForTest,
+        onAfterUnlinkBeforeFinalizeForTest: onAfterUnlinkBeforeFinalizeForTest,
+        unlinkFileOverrideForTest: unlinkFileOverrideForTest,
+      );
+    }
+    return Future.value(
+      EvidenceGcExecutionResult(
+        status: EvidenceGcExecutionStatus.preservedConservative,
+        ticketId: ticketId,
+      ),
+    );
   }
 
   @override

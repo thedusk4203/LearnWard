@@ -76,6 +76,40 @@ class _StubEvidenceFileStore implements LocalEvidenceFileStore {
   Future<void> deleteEvidence(String filePath) async {}
 
   @override
+  Future<ConfinedEvidenceExportRead> readConfinedEvidenceForExport(
+    String filePath,
+  ) async {
+    final bytes = _files[filePath] ?? _defaultJpegBytes;
+    final inspected = inspectAndValidateEvidenceBytes(bytes);
+    return ConfinedEvidenceExportRead.ok(
+      bytes: inspected.bytes,
+      mediaType: inspected.mediaType,
+      fileExtension: inspected.fileExtension,
+      byteLength: inspected.byteLength,
+      sha256Checksum: inspected.sha256Checksum,
+      redactedFileName: redactStoragePath(filePath),
+    );
+  }
+
+  @override
+  Future<EvidenceGcExecutionResult> executeCommittedGcTicket({
+    required String ticketId,
+    required LocalMetadataStore metadataStore,
+    required LocalDraftStore draftStore,
+    EvidenceGcLedgerPolicy ledgerPolicy = const EvidenceGcLedgerPolicy(),
+    String? expectedSourceFamilyId,
+    String? expectedActorUserId,
+    bool Function()? preUnlinkAuthorizedGuard,
+    Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
+    Future<void> Function(EvidenceGcTicketV1 ticket)?
+    onAfterUnlinkBeforeFinalizeForTest,
+    Future<void> Function(String filePath)? unlinkFileOverrideForTest,
+  }) async => EvidenceGcExecutionResult(
+    status: EvidenceGcExecutionStatus.preservedConservative,
+    ticketId: ticketId,
+  );
+
+  @override
   Future<CanonicalEvidenceSnapshot> saveCanonicalEvidenceSnapshot({
     required String localDraftId,
     required List<int> bytes,

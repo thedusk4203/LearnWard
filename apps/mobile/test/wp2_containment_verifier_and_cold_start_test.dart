@@ -3888,6 +3888,10 @@ class _RecordingCreateFamilyRepository implements FamilyRepository {
   @override
   Future<List<Family>> listMyFamilies() async =>
       List.unmodifiable(_createdFamilies);
+
+  @override
+  Future<Map<String, dynamic>> exportFamilyDataJson(FamilyId familyId) async =>
+      throw UnimplementedError();
 }
 
 class _SpyAuthHttpClient extends http.BaseClient {
@@ -3992,4 +3996,8 @@ class _ExplicitMembershipFamilyRepository implements FamilyRepository {
 
   @override
   Future<List<Family>> listMyFamilies() async => families;
+
+  @override
+  Future<Map<String, dynamic>> exportFamilyDataJson(FamilyId familyId) async =>
+      throw UnimplementedError();
 }
