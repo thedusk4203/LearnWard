@@ -88,7 +88,9 @@ class FakeLocalEvidenceFileStore implements LocalEvidenceFileStore {
     required LocalMetadataStore metadataStore,
     required LocalDraftStore draftStore,
     EvidenceGcLedgerPolicy ledgerPolicy = const EvidenceGcLedgerPolicy(),
-    bool allowResumeInProgress = false,
+    String? expectedSourceFamilyId,
+    String? expectedActorUserId,
+    bool Function()? preUnlinkAuthorizedGuard,
     Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
     Future<void> Function(EvidenceGcTicketV1 ticket)?
     onAfterUnlinkBeforeFinalizeForTest,

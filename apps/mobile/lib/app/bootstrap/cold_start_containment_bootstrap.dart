@@ -4104,14 +4104,15 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       }
 
       final gcResults = <EvidenceGcExecutionResult>[];
+      bool isAbandonmentScopeStillValid() => _isManualAbandonmentFenceValid(
+        capturedEpoch: capturedEpoch,
+        capturedScopeEpoch: capturedScopeEpoch,
+        capturedGeneration: actor.sessionGeneration,
+        capturedActorId: actor.userId,
+        capturedFamilyId: verifiedFamilyId,
+      );
       for (final ticketId in outcome.mintedTicketIds) {
-        if (!_isManualAbandonmentFenceValid(
-          capturedEpoch: capturedEpoch,
-          capturedScopeEpoch: capturedScopeEpoch,
-          capturedGeneration: actor.sessionGeneration,
-          capturedActorId: actor.userId,
-          capturedFamilyId: verifiedFamilyId,
-        )) {
+        if (!isAbandonmentScopeStillValid()) {
           return ManualAbandonmentResult(
             status: ManualAbandonmentStatus.committedDeferredOnScopeChange,
             draftOutcome: outcome,
@@ -4123,8 +4124,20 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
           ticketId: ticketId,
           metadataStore: metadataStore,
           draftStore: draftStore,
+          expectedSourceFamilyId: verifiedFamilyId,
+          expectedActorUserId: actor.userId,
+          preUnlinkAuthorizedGuard: isAbandonmentScopeStillValid,
         );
         gcResults.add(gcResult);
+        if (gcResult.status ==
+            EvidenceGcExecutionStatus.deferredScopeInvalidated) {
+          return ManualAbandonmentResult(
+            status: ManualAbandonmentStatus.committedDeferredOnScopeChange,
+            draftOutcome: outcome,
+            gcResults: List.unmodifiable(gcResults),
+            reason: 'Scope changed before physical unlink; durable ticket preserved for next authorized sweep.',
+          );
+        }
       }
 
       return ManualAbandonmentResult(
@@ -4224,10 +4237,87 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
     });
   }
 
+  static GcSweepGateStatus _mapSweepBlockedStatus(
+    ManualAbandonmentStatus status,
+  ) {
+    return switch (status) {
+      ManualAbandonmentStatus.blockedNotVerifiedParentMode =>
+        GcSweepGateStatus.blockedNotVerifiedParentMode,
+      ManualAbandonmentStatus.blockedOfflineOrUnverified =>
+        GcSweepGateStatus.blockedOfflineOrUnverified,
+      ManualAbandonmentStatus.blockedMembershipRevoked =>
+        GcSweepGateStatus.blockedMembershipRevoked,
+      _ => GcSweepGateStatus.blockedScopeInvalidated,
+    };
+  }
+
+  /// Auditable, strictly authorized, family- and actor-scoped physical GC sweep
+  /// (`R46-01`, `R46-02`).
+  ///
+  /// Conservative tightening beyond WP0: physical GC sweeps NEVER execute from
+  /// unauthenticated, offline/unverified, revoked, Child Mode, or mismatched
+  /// family/actor contexts. Tickets belonging to another family or another
+  /// original abandoning actor remain durably preserved (blocking writers)
+  /// until a genuinely safe, authorized session for that family and actor
+  /// executes the sweep.
   @override
-  Future<GcSweepSummary> runPendingEvidenceGcSweep() {
+  Future<GcSweepSummary> runPendingEvidenceGcSweep({
+    Future<void> Function(EvidenceGcTicketV1 ticket)? onBeforeTicketForTest,
+    Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
+    Future<void> Function(EvidenceGcTicketV1 ticket)?
+    onAfterUnlinkBeforeFinalizeForTest,
+  }) async {
+    if (!ref.mounted ||
+        _isFailClosedMasked ||
+        state.status != ColdStartContainmentStatus.verifiedParentMode ||
+        state.actorContext == null ||
+        state.verifiedFamily == null) {
+      return const GcSweepSummary(
+        results: [],
+        gateStatus: GcSweepGateStatus.blockedNotVerifiedParentMode,
+        reason: 'Physical GC sweep requires positively verified Parent Mode.',
+      );
+    }
+
+    final targetFamilyId = state.verifiedFamily!.id.value;
+    final precheck = await _verifyFreshOnlineAdultForAbandonment(
+      targetFamilyId: targetFamilyId,
+    );
+    if (precheck.blockedStatus != null || precheck.verifiedActor == null) {
+      return GcSweepSummary(
+        results: const [],
+        gateStatus: _mapSweepBlockedStatus(
+          precheck.blockedStatus ??
+              ManualAbandonmentStatus.blockedNotVerifiedParentMode,
+        ),
+        reason: precheck.blockedReason,
+      );
+    }
+
+    final actor = precheck.verifiedActor!;
+    final capturedEpoch = precheck.capturedEpoch;
+    final capturedScopeEpoch = precheck.capturedScopeEpoch;
+    final verifiedFamilyId = precheck.capturedFamilyId;
+
+    bool isSweepScopeStillValid() =>
+        ref.mounted &&
+        _isManualAbandonmentFenceValid(
+          capturedEpoch: capturedEpoch,
+          capturedScopeEpoch: capturedScopeEpoch,
+          capturedGeneration: actor.sessionGeneration,
+          capturedActorId: actor.userId,
+          capturedFamilyId: verifiedFamilyId,
+        );
+
     return _arbiter.run(() async {
-      if (!ref.mounted) return GcSweepSummary.empty;
+      if (!isSweepScopeStillValid()) {
+        return const GcSweepSummary(
+          results: [],
+          gateStatus: GcSweepGateStatus.blockedScopeInvalidated,
+          reason: 'Session or family scope changed before GC sweep entered production arbiter.',
+        );
+      }
+
       final metadataStore = ref.read(localMetadataStoreProvider);
       final draftStore = ref.read(localDraftStoreProvider);
       final evidenceFileStore = ref.read(localEvidenceFileStoreProvider);
@@ -4238,27 +4328,67 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       final PendingEvidenceGcV1 pendingGc;
       try {
         pendingGc = PendingEvidenceGcV1.parseOrEmpty(rawPending);
-      } on EvidenceGcLedgerCorruptException {
-        return GcSweepSummary.empty;
+      } on EvidenceGcLedgerCorruptException catch (e) {
+        return GcSweepSummary(
+          results: const [],
+          gateStatus: GcSweepGateStatus.blockedCorruptLedger,
+          authorizedFamilyId: verifiedFamilyId,
+          authorizedActorUserId: actor.userId,
+          reason: e.message,
+        );
       }
       if (pendingGc.tickets.isEmpty) {
-        return GcSweepSummary.empty;
+        return GcSweepSummary(
+          results: const [],
+          gateStatus: GcSweepGateStatus.executed,
+          authorizedFamilyId: verifiedFamilyId,
+          authorizedActorUserId: actor.userId,
+        );
       }
 
       final results = <EvidenceGcExecutionResult>[];
       var deleted = 0;
       var alreadyAbsent = 0;
       var deferredCap = 0;
+      var deferredScope = 0;
+      var skippedScopeMismatch = 0;
+      var alreadyClaimed = 0;
       var preservedConservative = 0;
       var failed = 0;
+      var abortedMidSweep = false;
 
       for (final ticket in pendingGc.tickets) {
-        if (!ref.mounted) break;
+        if (!isSweepScopeStillValid()) {
+          abortedMidSweep = true;
+          break;
+        }
+
+        // Strict ticket-level family AND actor scope gate (`R46-02`).
+        if (ticket.sourceFamilyId.trim() != verifiedFamilyId ||
+            ticket.abandonedByActorUserId.trim() != actor.userId.trim()) {
+          skippedScopeMismatch++;
+          continue;
+        }
+
+        if (onBeforeTicketForTest != null) {
+          await onBeforeTicketForTest(ticket);
+        }
+
+        if (!isSweepScopeStillValid()) {
+          abortedMidSweep = true;
+          break;
+        }
+
         final res = await evidenceFileStore.executeCommittedGcTicket(
           ticketId: ticket.ticketId,
           metadataStore: metadataStore,
           draftStore: draftStore,
-          allowResumeInProgress: true,
+          expectedSourceFamilyId: verifiedFamilyId,
+          expectedActorUserId: actor.userId,
+          preUnlinkAuthorizedGuard: isSweepScopeStillValid,
+          onPreUnlinkForTest: onPreUnlinkForTest,
+          onAfterUnlinkBeforeFinalizeForTest:
+              onAfterUnlinkBeforeFinalizeForTest,
         );
         results.add(res);
         switch (res.status) {
@@ -4268,6 +4398,11 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
             alreadyAbsent++;
           case EvidenceGcExecutionStatus.deferredCapacityBlocked:
             deferredCap++;
+          case EvidenceGcExecutionStatus.deferredScopeInvalidated:
+            deferredScope++;
+            abortedMidSweep = true;
+          case EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker:
+            alreadyClaimed++;
           case EvidenceGcExecutionStatus.preservedConservative:
             preservedConservative++;
           case EvidenceGcExecutionStatus.deletionFailed:
@@ -4276,19 +4411,34 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
           case EvidenceGcExecutionStatus.rejectedMissingOrInvalidTicket:
           case EvidenceGcExecutionStatus.rejectedTicketPathMismatch:
           case EvidenceGcExecutionStatus.rejectedOutOfBounds:
-          case EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker:
             break;
+        }
+
+        if (abortedMidSweep || !isSweepScopeStillValid()) {
+          abortedMidSweep = true;
+          break;
         }
       }
 
       return GcSweepSummary(
         results: List.unmodifiable(results),
+        gateStatus: abortedMidSweep
+            ? GcSweepGateStatus.abortedMidSweepScopeInvalidated
+            : GcSweepGateStatus.executed,
+        authorizedFamilyId: verifiedFamilyId,
+        authorizedActorUserId: actor.userId,
         ticketsProcessed: results.length,
         deletedCount: deleted,
         alreadyAbsentCount: alreadyAbsent,
         deferredCapacityBlockedCount: deferredCap,
+        deferredScopeInvalidatedCount: deferredScope,
+        skippedScopeMismatchCount: skippedScopeMismatch,
+        alreadyClaimedByConcurrentWorkerCount: alreadyClaimed,
         preservedConservativeCount: preservedConservative,
         failedCount: failed,
+        reason: abortedMidSweep
+            ? 'Sweep stopped early because authorization/session/family scope changed mid-sweep.'
+            : null,
       );
     });
   }

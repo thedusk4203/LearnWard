@@ -245,24 +245,254 @@ abstract interface class LocalEvidenceFileStore
 
   /// Executes physical evidence unlinking ONLY after loading and validating a
   /// durable SQLite `EvidenceGcTicketV1` directly from [metadataStore],
-  /// verifying path confinement, zero draft references, and guaranteed durable
-  /// retirement capacity (`R + A <= C`), followed by atomic `L3` retirement into
-  /// `retired_evidence_paths_v1` (`docs/27 §5.3, §6.4`, `C1-I13`, `C1-I14`).
+  /// verifying durable cross-connection ownership/fencing (`R46-01`), optional
+  /// active family/actor scope guards (`R46-02`), path confinement, zero draft
+  /// references, and guaranteed durable retirement capacity (`R + A <= C`),
+  /// followed by atomic `L3` retirement into `retired_evidence_paths_v1`
+  /// (`docs/27 §5.3, §6.4`, `C1-I13`, `C1-I14`).
   ///
-  /// Zero caller boolean trust flags. Fails closed to `preservedConservative`
-  /// if [draftStore.isEvidenceGcWriterFenceReady] is false, or to
-  /// `deferredCapacityBlocked` if durable retirement storage cannot be guaranteed.
+  /// Zero caller boolean trust or takeover flags. Fails closed to
+  /// `preservedConservative` if [draftStore.isEvidenceGcWriterFenceReady] is
+  /// false or if an `unlinking_in_progress` ticket lacks verifiable durable
+  /// ownership metadata; fails closed to `deferredCapacityBlocked` if durable
+  /// retirement storage cannot be guaranteed.
   Future<EvidenceGcExecutionResult> executeCommittedGcTicket({
     required String ticketId,
     required LocalMetadataStore metadataStore,
     required LocalDraftStore draftStore,
     EvidenceGcLedgerPolicy ledgerPolicy = const EvidenceGcLedgerPolicy(),
-    bool allowResumeInProgress = false,
+    String? expectedSourceFamilyId,
+    String? expectedActorUserId,
+    bool Function()? preUnlinkAuthorizedGuard,
     Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
     Future<void> Function(EvidenceGcTicketV1 ticket)?
     onAfterUnlinkBeforeFinalizeForTest,
     Future<void> Function(String filePath)? unlinkFileOverrideForTest,
   });
+}
+
+/// Result of probing whether a previous GC claim owner's process is provably
+/// dead (`R46-01`).
+enum GcDeadBootProbeResult {
+  liveInProcess,
+  liveExternalProcessLockHeld,
+  confirmedDeadViaUnlockedLockfile,
+  noLockfileFound,
+}
+
+final class _DirBootLockState {
+  _DirBootLockState({
+    required this.raf,
+    required this.lockFile,
+    this.activeClaimCount = 0,
+  });
+
+  final RandomAccessFile raf;
+  final File lockFile;
+  int activeClaimCount;
+}
+
+/// Process-scoped GC worker runtime identity combining:
+/// 1. Process-wide in-memory live boot/claim tracking across all
+///    [DefaultLocalEvidenceFileStore] instances in the running VM, AND
+/// 2. Per-boot exclusive OS lockfiles (`<baseDir>/gc_runtime_locks/boot_<id>.lock`)
+///    held for the duration of active GC claims so genuine process crashes
+///    (`SIGKILL` / power loss) release the kernel lock and can be proven dead
+///    after restart while live sibling workers or live external processes are
+///    never preempted (`R46-01`).
+final class GcRuntimeSession {
+  GcRuntimeSession._internal(this.bootId) {
+    _liveBootIds.add(bootId);
+  }
+
+  /// Process-wide singleton shared by all default [DefaultLocalEvidenceFileStore]
+  /// instances within one running OS process.
+  static final GcRuntimeSession processDefault = GcRuntimeSession._internal(
+    'boot_${generateUuid()}',
+  );
+
+  /// Creates an isolated runtime session representing an independent OS process
+  /// or a genuine post-crash process restart in deterministic tests.
+  static GcRuntimeSession createForSimulatedProcess({String? bootId}) {
+    final normalized = (bootId ?? 'boot_${generateUuid()}').trim();
+    if (normalized.isEmpty) {
+      throw ArgumentError.value(bootId, 'bootId', 'Cannot be empty.');
+    }
+    return GcRuntimeSession._internal(normalized);
+  }
+
+  static final Set<String> _liveBootIds = <String>{};
+  static final Set<String> _activeLeaseTokens = <String>{};
+
+  final String bootId;
+  bool _isDisposed = false;
+  int _workerCounter = 0;
+  final Map<String, _DirBootLockState> _heldLocksByBaseDir =
+      <String, _DirBootLockState>{};
+  final Set<String> _confirmedDeadBootIds = <String>{};
+
+  bool get isDisposed => _isDisposed;
+
+  String nextWorkerId() => 'gcw_${bootId}_${++_workerCounter}';
+
+  static String _sanitizeBootId(String raw) =>
+      raw.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+
+  static File _bootLockFileFor({
+    required Directory baseDir,
+    required String bootId,
+  }) {
+    final locksDir = Directory(p.join(baseDir.path, 'gc_runtime_locks'));
+    return File(p.join(locksDir.path, 'boot_${_sanitizeBootId(bootId)}.lock'));
+  }
+
+  /// Whether [ownerBootId] or [ownerLeaseToken] is provably live inside the
+  /// current VM process.
+  bool isClaimOrBootLiveInProcess({
+    required String ownerBootId,
+    required String ownerLeaseToken,
+  }) {
+    return _activeLeaseTokens.contains(ownerLeaseToken) ||
+        _liveBootIds.contains(ownerBootId);
+  }
+
+  /// Acquires (or ref-counts) the exclusive OS lockfile for this boot session
+  /// under [baseDir] and registers [leaseToken] as live BEFORE writing
+  /// `unlinking_in_progress` to SQLite.
+  void registerLiveClaim(String leaseToken, Directory baseDir) {
+    if (_isDisposed) {
+      throw StateError(
+        'Cannot register GC claim on a disposed GcRuntimeSession.',
+      );
+    }
+    final canonicalBase = p.canonicalize(baseDir.path);
+    final existing = _heldLocksByBaseDir[canonicalBase];
+    if (existing != null) {
+      existing.activeClaimCount++;
+      _activeLeaseTokens.add(leaseToken);
+      return;
+    }
+
+    final lockFile = _bootLockFileFor(baseDir: baseDir, bootId: bootId);
+    if (!lockFile.parent.existsSync()) {
+      lockFile.parent.createSync(recursive: true);
+    }
+    final raf = lockFile.openSync(mode: FileMode.write);
+    try {
+      raf.lockSync(FileLock.exclusive);
+    } catch (_) {
+      try {
+        raf.closeSync();
+      } catch (_) {}
+      rethrow;
+    }
+    _heldLocksByBaseDir[canonicalBase] = _DirBootLockState(
+      raf: raf,
+      lockFile: lockFile,
+      activeClaimCount: 1,
+    );
+    _activeLeaseTokens.add(leaseToken);
+  }
+
+  /// Releases [leaseToken] and unlocks/closes the OS lockfile when no claims
+  /// remain for [baseDir]. On clean completion/revert, removes the lockfile;
+  /// on simulated crash ([preserveLockArtifactForCrash] == true), leaves the
+  /// unlocked lockfile on disk (matching OS `SIGKILL` semantics) with zero
+  /// open handles.
+  void releaseLiveClaim(
+    String leaseToken,
+    Directory baseDir, {
+    required bool preserveLockArtifactForCrash,
+  }) {
+    _activeLeaseTokens.remove(leaseToken);
+    final canonicalBase = p.canonicalize(baseDir.path);
+    final state = _heldLocksByBaseDir[canonicalBase];
+    if (state == null) return;
+    state.activeClaimCount--;
+    if (state.activeClaimCount > 0) return;
+
+    _heldLocksByBaseDir.remove(canonicalBase);
+    try {
+      state.raf.unlockSync();
+    } catch (_) {}
+    try {
+      state.raf.closeSync();
+    } catch (_) {}
+    if (!preserveLockArtifactForCrash) {
+      try {
+        if (state.lockFile.existsSync()) {
+          state.lockFile.deleteSync();
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// Probes whether [ownerBootId] is provably dead by checking the in-process
+  /// live registry first and then attempting a non-blocking exclusive OS lock
+  /// on `<baseDir>/gc_runtime_locks/boot_<ownerBootId>.lock`.
+  GcDeadBootProbeResult probeDeadBootProcess({
+    required String ownerBootId,
+    required Directory baseDir,
+  }) {
+    if (_liveBootIds.contains(ownerBootId)) {
+      return GcDeadBootProbeResult.liveInProcess;
+    }
+    if (_confirmedDeadBootIds.contains(ownerBootId)) {
+      return GcDeadBootProbeResult.confirmedDeadViaUnlockedLockfile;
+    }
+    final lockFile = _bootLockFileFor(baseDir: baseDir, bootId: ownerBootId);
+    if (!lockFile.existsSync()) {
+      return GcDeadBootProbeResult.noLockfileFound;
+    }
+    RandomAccessFile? probeRaf;
+    try {
+      probeRaf = lockFile.openSync(mode: FileMode.append);
+      probeRaf.lockSync(FileLock.exclusive);
+      try {
+        probeRaf.unlockSync();
+      } catch (_) {}
+      _confirmedDeadBootIds.add(ownerBootId);
+      return GcDeadBootProbeResult.confirmedDeadViaUnlockedLockfile;
+    } on FileSystemException {
+      return GcDeadBootProbeResult.liveExternalProcessLockHeld;
+    } finally {
+      try {
+        probeRaf?.closeSync();
+      } catch (_) {}
+    }
+  }
+
+  /// Removes a confirmed-dead boot session's stale lockfile best-effort after
+  /// SQLite CAS takeover commits.
+  void deleteDeadBootLockFileBestEffort({
+    required String ownerBootId,
+    required Directory baseDir,
+  }) {
+    if (_liveBootIds.contains(ownerBootId)) return;
+    final lockFile = _bootLockFileFor(baseDir: baseDir, bootId: ownerBootId);
+    try {
+      if (lockFile.existsSync()) {
+        lockFile.deleteSync();
+      }
+    } catch (_) {}
+  }
+
+  /// Terminates this simulated process session, closing any open OS lock
+  /// handles while preserving any crash lockfile artifacts on disk.
+  void disposeForSimulatedProcessExit() {
+    if (_isDisposed) return;
+    _isDisposed = true;
+    _liveBootIds.remove(bootId);
+    for (final state in _heldLocksByBaseDir.values) {
+      try {
+        state.raf.unlockSync();
+      } catch (_) {}
+      try {
+        state.raf.closeSync();
+      } catch (_) {}
+    }
+    _heldLocksByBaseDir.clear();
+  }
 }
 
 final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
@@ -272,9 +502,14 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
     this.onBeforeCanonicalVerify,
     String Function()? suffixGenerator,
     DateTime Function()? clock,
+    GcRuntimeSession? gcRuntimeSession,
+    this.claimLeaseDuration = EvidenceGcTicketV1.defaultClaimLeaseDuration,
   }) : _customBaseDir = baseDirectory,
        _suffixGenerator = suffixGenerator ?? generateUuid,
-       _clock = clock ?? DateTime.now;
+       _clock = clock ?? DateTime.now,
+       _gcRuntimeSession = gcRuntimeSession ?? GcRuntimeSession.processDefault {
+    _workerInstanceId = _gcRuntimeSession.nextWorkerId();
+  }
 
   final Directory? _customBaseDir;
 
@@ -290,13 +525,26 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
   /// Clock seam for deterministic timestamping. Defaults to [DateTime.now].
   final DateTime Function() _clock;
 
+  /// Process-scoped GC runtime session for cross-connection live ownership and
+  /// post-crash lockfile verification (`R46-01`).
+  final GcRuntimeSession _gcRuntimeSession;
+
+  /// Durable claim lease duration written into `EvidenceGcTicketV1.claimExpiresAtUtc`.
+  final Duration claimLeaseDuration;
+
+  /// Unique durable worker ID for this store instance.
+  late final String _workerInstanceId;
+
   /// In-process guard preventing overlapping execution on the exact same
   /// `ticketId` within one store instance.
   final Set<String> _inFlightTicketIds = <String>{};
 
+  Future<Directory> _getBaseDirectory() async {
+    return _customBaseDir ?? await getApplicationDocumentsDirectory();
+  }
+
   Future<Directory> _getEvidenceDirectory() async {
-    final Directory base =
-        _customBaseDir ?? await getApplicationDocumentsDirectory();
+    final Directory base = await _getBaseDirectory();
     final dir = Directory('${base.path}/draft_evidence');
     if (!dir.existsSync()) {
       dir.createSync(recursive: true);
@@ -1012,7 +1260,9 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
     required LocalMetadataStore metadataStore,
     required LocalDraftStore draftStore,
     EvidenceGcLedgerPolicy ledgerPolicy = const EvidenceGcLedgerPolicy(),
-    bool allowResumeInProgress = false,
+    String? expectedSourceFamilyId,
+    String? expectedActorUserId,
+    bool Function()? preUnlinkAuthorizedGuard,
     Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
     Future<void> Function(EvidenceGcTicketV1 ticket)?
     onAfterUnlinkBeforeFinalizeForTest,
@@ -1027,6 +1277,14 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
       );
     }
 
+    if (_gcRuntimeSession.isDisposed) {
+      return EvidenceGcExecutionResult(
+        status: EvidenceGcExecutionStatus.preservedConservative,
+        ticketId: trimmedTicketId,
+        reason: 'GC runtime session has terminated.',
+      );
+    }
+
     // Fail-closed safety clause (C1-I13, R44-01, R44-05):
     // Refuse physical unlinking unless universal draft writer fences + integrity
     // validation are active on the target draft store.
@@ -1038,6 +1296,15 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
       );
     }
 
+    // Defense-in-depth pre-execution scope check (`R46-02`).
+    if (preUnlinkAuthorizedGuard != null && !preUnlinkAuthorizedGuard()) {
+      return EvidenceGcExecutionResult(
+        status: EvidenceGcExecutionStatus.deferredScopeInvalidated,
+        ticketId: trimmedTicketId,
+        reason: 'Active authorization/scope guard failed before claiming GC ticket.',
+      );
+    }
+
     if (!_inFlightTicketIds.add(trimmedTicketId)) {
       return EvidenceGcExecutionResult(
         status: EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
@@ -1046,10 +1313,18 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
       );
     }
 
+    Directory? lockBaseDir;
+    String? activeLeaseToken;
+    var finalizedOrReverted = false;
+
     try {
+      final baseDir = await _getBaseDirectory();
+      lockBaseDir = baseDir;
+
       // -----------------------------------------------------------------------
-      // L2: Load & validate SQLite ticket, check confinement, 0 refs, and
-      //     guaranteed durable retirement capacity, then CAS claim.
+      // L2: Load & validate SQLite ticket, check scope, confinement, 0 refs,
+      //     guaranteed durable retirement capacity, and durable ownership /
+      //     post-crash recovery proof (`R46-01`, `R46-02`), then CAS claim.
       // -----------------------------------------------------------------------
       EvidenceGcTicketV1? claimedTicket;
       String? targetDiskPath;
@@ -1059,6 +1334,14 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
       var sawPendingOnInitialRead = false;
 
       for (var claimAttempt = 0; claimAttempt < 8; claimAttempt++) {
+        if (preUnlinkAuthorizedGuard != null && !preUnlinkAuthorizedGuard()) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.deferredScopeInvalidated,
+            ticketId: trimmedTicketId,
+            reason: 'Active authorization/scope guard invalidated before SQLite claim.',
+          );
+        }
+
         final rawPending = await metadataStore.readMetadata(
           EvidenceGcMetadataKeys.pendingEvidenceGcV1,
         );
@@ -1093,6 +1376,27 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
             ticketId: trimmedTicketId,
             reason:
                 'No durable EvidenceGcTicketV1 found in pending_evidence_gc_v1 for $trimmedTicketId.',
+          );
+        }
+
+        // Ticket-level family & actor scope binding (`R46-02`).
+        if (expectedSourceFamilyId != null &&
+            ticket.sourceFamilyId.trim() != expectedSourceFamilyId.trim()) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.deferredScopeInvalidated,
+            ticketId: trimmedTicketId,
+            filePath: ticket.canonicalAbsolutePath,
+            reason: 'GC ticket belongs to a different family than the active verified scope.',
+          );
+        }
+        if (expectedActorUserId != null &&
+            ticket.abandonedByActorUserId.trim() !=
+                expectedActorUserId.trim()) {
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.deferredScopeInvalidated,
+            ticketId: trimmedTicketId,
+            filePath: ticket.canonicalAbsolutePath,
+            reason: 'GC ticket belongs to a different actor than the active verified session.',
           );
         }
 
@@ -1192,31 +1496,97 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
           );
         }
 
+        final nowUtc = _clock().toUtc();
+        String? recoveredDeadBootId;
+
         if (ticket.status == EvidenceGcTicketStatus.unlinkingInProgress) {
-          if (!allowResumeInProgress || sawPendingOnInitialRead) {
-            // Another concurrent GC worker already claimed this ticket.
+          // R46-01: NEVER treat `unlinking_in_progress` alone as proof that the
+          // previous worker has died. Require verifiable durable ownership AND
+          // positive proof of post-crash death or non-live expired lease.
+          if (!ticket.hasCompleteClaimOwnership) {
+            return EvidenceGcExecutionResult(
+              status: EvidenceGcExecutionStatus.preservedConservative,
+              ticketId: trimmedTicketId,
+              filePath: inspection.canonicalFilePath,
+              reason: 'In-progress GC ticket lacks verifiable durable ownership metadata; preserving file and active ticket conservatively.',
+            );
+          }
+
+          if (sawPendingOnInitialRead) {
             return EvidenceGcExecutionResult(
               status:
                   EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
               ticketId: trimmedTicketId,
               filePath: inspection.canonicalFilePath,
-              reason: 'Ticket was already claimed concurrently by another GC worker.',
+              reason: 'Ticket was claimed concurrently by another GC worker.',
             );
           }
-          // Explicit restart/crash recovery (`allowResumeInProgress: true`):
-          // resume idempotently after verifying capacity guarantee above.
-          claimedTicket = ticket;
-          targetCanonicalPath = inspection.canonicalFilePath;
-          targetResolvedPath = inspection.resolvedFilePath;
-          targetDiskPath =
-              inspection.resolvedFilePath ?? inspection.canonicalFilePath;
-          wasAlreadyAbsent =
-              inspection.entityType == FileSystemEntityType.notFound;
-          break;
+
+          final ownerBootId = ticket.claimProcessBootId!;
+          final ownerLeaseToken = ticket.claimLeaseToken!;
+          final ownerExpiresAtUtc = ticket.claimExpiresAtUtc!;
+
+          if (_gcRuntimeSession.isClaimOrBootLiveInProcess(
+            ownerBootId: ownerBootId,
+            ownerLeaseToken: ownerLeaseToken,
+          )) {
+            return EvidenceGcExecutionResult(
+              status:
+                  EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+              ticketId: trimmedTicketId,
+              filePath: inspection.canonicalFilePath,
+              reason:
+                  'Ticket is actively owned by a live in-process GC worker.',
+            );
+          }
+
+          final probe = _gcRuntimeSession.probeDeadBootProcess(
+            ownerBootId: ownerBootId,
+            baseDir: baseDir,
+          );
+          if (probe == GcDeadBootProbeResult.liveInProcess ||
+              probe == GcDeadBootProbeResult.liveExternalProcessLockHeld) {
+            return EvidenceGcExecutionResult(
+              status:
+                  EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+              ticketId: trimmedTicketId,
+              filePath: inspection.canonicalFilePath,
+              reason:
+                  'Ticket owner process still holds its exclusive boot lock.',
+            );
+          }
+
+          final confirmedDeadByProcessRestart =
+              ownerBootId != _gcRuntimeSession.bootId &&
+              probe == GcDeadBootProbeResult.confirmedDeadViaUnlockedLockfile;
+          final confirmedStaleByLeaseExpiry =
+              !nowUtc.isBefore(ownerExpiresAtUtc) &&
+              (probe ==
+                      GcDeadBootProbeResult.confirmedDeadViaUnlockedLockfile ||
+                  probe == GcDeadBootProbeResult.noLockfileFound);
+
+          if (!confirmedDeadByProcessRestart && !confirmedStaleByLeaseExpiry) {
+            return EvidenceGcExecutionResult(
+              status:
+                  EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+              ticketId: trimmedTicketId,
+              filePath: inspection.canonicalFilePath,
+              reason: 'Cannot establish that prior GC owner has terminated and claim lease has not expired; preserving conservatively.',
+            );
+          }
+
+          if (probe == GcDeadBootProbeResult.confirmedDeadViaUnlockedLockfile) {
+            recoveredDeadBootId = ownerBootId;
+          }
         }
 
-        // CAS transition: tombstoned_pending_unlink -> unlinking_in_progress.
-        final nowUtc = _clock().toUtc();
+        // Acquire exclusive boot lock & live-claim registration BEFORE writing
+        // `unlinking_in_progress` to SQLite (`R46-01`).
+        final candidateLeaseToken = 'gcl_${_suffixGenerator()}';
+        final nextFencingEpoch = ticket.claimFencingEpoch + 1;
+        final nextExpiresAtUtc = nowUtc.add(claimLeaseDuration);
+        _gcRuntimeSession.registerLiveClaim(candidateLeaseToken, baseDir);
+
         final nextTicket = ticket.copyWith(
           status: EvidenceGcTicketStatus.unlinkingInProgress,
           resolvedAbsolutePath: inspection.resolvedFilePath == null
@@ -1226,23 +1596,39 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
                 ),
           attemptCount: ticket.attemptCount + 1,
           lastAttemptAtUtc: nowUtc,
+          claimOwnerWorkerId: _workerInstanceId,
+          claimProcessBootId: _gcRuntimeSession.bootId,
+          claimLeaseToken: candidateLeaseToken,
+          claimFencingEpoch: nextFencingEpoch,
+          claimExpiresAtUtc: nextExpiresAtUtc,
         );
         final nextPending = pendingGc.replaceTicket(nextTicket);
-        final casCommitted = await metadataStore.compareAndSwapMetadataBatch(
-          expectedValues: {
-            EvidenceGcMetadataKeys.pendingEvidenceGcV1: rawPending,
-            EvidenceGcMetadataKeys.retiredEvidencePathsV1: rawRetired,
-          },
-          mutations: [
-            MetadataMutation.upsert(
-              key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
-              value: nextPending.toJsonString(),
-              updatedAt: nowUtc,
-            ),
-          ],
-        );
+        final bool casCommitted;
+        try {
+          casCommitted = await metadataStore.compareAndSwapMetadataBatch(
+            expectedValues: {
+              EvidenceGcMetadataKeys.pendingEvidenceGcV1: rawPending,
+              EvidenceGcMetadataKeys.retiredEvidencePathsV1: rawRetired,
+            },
+            mutations: [
+              MetadataMutation.upsert(
+                key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+                value: nextPending.toJsonString(),
+                updatedAt: nowUtc,
+              ),
+            ],
+          );
+        } catch (_) {
+          _gcRuntimeSession.releaseLiveClaim(
+            candidateLeaseToken,
+            baseDir,
+            preserveLockArtifactForCrash: false,
+          );
+          rethrow;
+        }
 
         if (casCommitted) {
+          activeLeaseToken = candidateLeaseToken;
           claimedTicket = nextTicket;
           targetCanonicalPath = inspection.canonicalFilePath;
           targetResolvedPath = inspection.resolvedFilePath;
@@ -1250,11 +1636,27 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
               inspection.resolvedFilePath ?? inspection.canonicalFilePath;
           wasAlreadyAbsent =
               inspection.entityType == FileSystemEntityType.notFound;
+          if (recoveredDeadBootId != null &&
+              !nextPending.tickets.any(
+                (t) => t.claimProcessBootId == recoveredDeadBootId,
+              )) {
+            _gcRuntimeSession.deleteDeadBootLockFileBestEffort(
+              ownerBootId: recoveredDeadBootId,
+              baseDir: baseDir,
+            );
+          }
           break;
         }
+
+        _gcRuntimeSession.releaseLiveClaim(
+          candidateLeaseToken,
+          baseDir,
+          preserveLockArtifactForCrash: false,
+        );
       }
 
       if (claimedTicket == null ||
+          activeLeaseToken == null ||
           targetDiskPath == null ||
           targetCanonicalPath == null) {
         return EvidenceGcExecutionResult(
@@ -1264,11 +1666,51 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
         );
       }
 
+      final myLeaseToken = activeLeaseToken;
+      final myFencingEpoch = claimedTicket.claimFencingEpoch;
+
       // -----------------------------------------------------------------------
       // Test seam after SQLite claim and immediately before physical unlink.
       // -----------------------------------------------------------------------
       if (onPreUnlinkForTest != null) {
         await onPreUnlinkForTest(claimedTicket);
+      }
+
+      // Defense-in-depth authorization/scope re-check immediately before
+      // destructive unlink (`R46-02`).
+      if (preUnlinkAuthorizedGuard != null && !preUnlinkAuthorizedGuard()) {
+        await _revertTicketToPendingIfOwned(
+          metadataStore: metadataStore,
+          ticketId: trimmedTicketId,
+          expectedLeaseToken: myLeaseToken,
+          expectedFencingEpoch: myFencingEpoch,
+        );
+        finalizedOrReverted = true;
+        return EvidenceGcExecutionResult(
+          status: EvidenceGcExecutionStatus.deferredScopeInvalidated,
+          ticketId: trimmedTicketId,
+          filePath: targetCanonicalPath,
+          reason: 'Authorization/scope invalidated immediately before physical unlink; ticket reverted and file preserved.',
+        );
+      }
+
+      // Pre-unlink SQLite fencing re-verification (`R46-01`): prove this worker
+      // STILL owns the monotonic fencing epoch & unexpired lease before unlink!
+      final fenceStillOwned = await _verifyOwnClaimFenceInSqlite(
+        metadataStore: metadataStore,
+        ticketId: trimmedTicketId,
+        expectedLeaseToken: myLeaseToken,
+        expectedFencingEpoch: myFencingEpoch,
+        nowUtc: _clock().toUtc(),
+      );
+      if (!fenceStillOwned) {
+        finalizedOrReverted = true;
+        return EvidenceGcExecutionResult(
+          status: EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+          ticketId: trimmedTicketId,
+          filePath: targetCanonicalPath,
+          reason: 'GC claim lease expired or was superseded by a higher fencing epoch before physical unlink.',
+        );
       }
 
       // Defense-in-depth reference re-check before physical unlink.
@@ -1279,10 +1721,13 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
         resolvedFilePath: targetResolvedPath,
       );
       if (preUnlinkRefs > 0) {
-        await _revertTicketToPendingBestEffort(
+        await _revertTicketToPendingIfOwned(
           metadataStore: metadataStore,
           ticketId: trimmedTicketId,
+          expectedLeaseToken: myLeaseToken,
+          expectedFencingEpoch: myFencingEpoch,
         );
+        finalizedOrReverted = true;
         return EvidenceGcExecutionResult(
           status: EvidenceGcExecutionStatus.preservedReferenced,
           ticketId: trimmedTicketId,
@@ -1306,10 +1751,13 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
         } on PathNotFoundException {
           wasAlreadyAbsent = true;
         } catch (e) {
-          await _revertTicketToPendingBestEffort(
+          await _revertTicketToPendingIfOwned(
             metadataStore: metadataStore,
             ticketId: trimmedTicketId,
+            expectedLeaseToken: myLeaseToken,
+            expectedFencingEpoch: myFencingEpoch,
           );
+          finalizedOrReverted = true;
           return EvidenceGcExecutionResult(
             status: EvidenceGcExecutionStatus.deletionFailed,
             ticketId: trimmedTicketId,
@@ -1344,6 +1792,7 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
 
         final currentTicket = latestPending.findByTicketId(trimmedTicketId);
         if (currentTicket == null) {
+          finalizedOrReverted = true;
           final alreadyRetired = latestRetired.matchesIdentity(
             claimedTicket.pathIdentity,
           );
@@ -1354,6 +1803,19 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
             ticketId: trimmedTicketId,
             filePath: targetCanonicalPath,
             retired: alreadyRetired,
+          );
+        }
+
+        // Fencing check at L3: never mutate or finalize a ticket superseded by
+        // a higher fencing epoch (`R46-01`).
+        if (currentTicket.claimLeaseToken != myLeaseToken ||
+            currentTicket.claimFencingEpoch != myFencingEpoch) {
+          finalizedOrReverted = true;
+          return EvidenceGcExecutionResult(
+            status: EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker,
+            ticketId: trimmedTicketId,
+            filePath: targetCanonicalPath,
+            reason: 'Ticket ownership was superseded before L3 finalization.',
           );
         }
 
@@ -1409,6 +1871,7 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
         );
 
         if (finalized) {
+          finalizedOrReverted = true;
           return EvidenceGcExecutionResult(
             status: wasAlreadyAbsent
                 ? EvidenceGcExecutionStatus.alreadyAbsent
@@ -1434,13 +1897,46 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
         reason: 'Unexpected error in executeCommittedGcTicket: $e',
       );
     } finally {
+      if (activeLeaseToken != null && lockBaseDir != null) {
+        _gcRuntimeSession.releaseLiveClaim(
+          activeLeaseToken,
+          lockBaseDir,
+          preserveLockArtifactForCrash: !finalizedOrReverted,
+        );
+      }
       _inFlightTicketIds.remove(trimmedTicketId);
     }
   }
 
-  Future<void> _revertTicketToPendingBestEffort({
+  Future<bool> _verifyOwnClaimFenceInSqlite({
     required LocalMetadataStore metadataStore,
     required String ticketId,
+    required String expectedLeaseToken,
+    required int expectedFencingEpoch,
+    required DateTime nowUtc,
+  }) async {
+    final rawPending = await metadataStore.readMetadata(
+      EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+    );
+    final pendingGc = PendingEvidenceGcV1.parseOrEmpty(rawPending);
+    final current = pendingGc.findByTicketId(ticketId);
+    if (current == null ||
+        current.status != EvidenceGcTicketStatus.unlinkingInProgress ||
+        current.claimOwnerWorkerId != _workerInstanceId ||
+        current.claimProcessBootId != _gcRuntimeSession.bootId ||
+        current.claimLeaseToken != expectedLeaseToken ||
+        current.claimFencingEpoch != expectedFencingEpoch ||
+        current.claimExpiresAtUtc == null) {
+      return false;
+    }
+    return nowUtc.isBefore(current.claimExpiresAtUtc!);
+  }
+
+  Future<void> _revertTicketToPendingIfOwned({
+    required LocalMetadataStore metadataStore,
+    required String ticketId,
+    required String expectedLeaseToken,
+    required int expectedFencingEpoch,
   }) async {
     try {
       for (var attempt = 0; attempt < 4; attempt++) {
@@ -1450,12 +1946,15 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
         final pendingGc = PendingEvidenceGcV1.parseOrEmpty(rawPending);
         final current = pendingGc.findByTicketId(ticketId);
         if (current == null ||
-            current.status != EvidenceGcTicketStatus.unlinkingInProgress) {
+            current.status != EvidenceGcTicketStatus.unlinkingInProgress ||
+            current.claimLeaseToken != expectedLeaseToken ||
+            current.claimFencingEpoch != expectedFencingEpoch) {
           return;
         }
         final reverted = pendingGc.replaceTicket(
           current.copyWith(
             status: EvidenceGcTicketStatus.tombstonedPendingUnlink,
+            clearClaimOwnership: true,
           ),
         );
         final committed = await metadataStore.compareAndSwapMetadataBatch(

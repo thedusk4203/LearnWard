@@ -1,4 +1,5 @@
 import 'command_lifecycle_states.dart';
+import 'evidence_gc_models.dart';
 import 'local_draft_store.dart';
 import 'pending_reward_command_store.dart';
 
@@ -95,13 +96,14 @@ final class CommandAbandonmentOutcome {
 }
 
 /// Execution outcome for SQLite-verified ticketed physical evidence GC
-/// (`docs/27 §5.3, §6.4`, `C1-I14`, `R44-02`, `R44-05`).
+/// (`docs/27 §5.3, §6.4`, `C1-I14`, `R44-02`, `R44-05`, `R46-01`, `R46-02`).
 enum EvidenceGcExecutionStatus {
   deleted,
   alreadyAbsent,
   preservedReferenced,
   preservedConservative,
   deferredCapacityBlocked,
+  deferredScopeInvalidated,
   rejectedMissingOrInvalidTicket,
   rejectedTicketPathMismatch,
   rejectedOutOfBounds,
@@ -136,27 +138,52 @@ final class EvidenceGcExecutionResult {
       'EvidenceGcExecutionResult(status: $status, ticketId: $ticketId, retired: $retired, refs: $referenceCount, reason: $reason)';
 }
 
+/// Auditable authorization & scope gate outcome for physical GC sweeps (`R46-02`).
+enum GcSweepGateStatus {
+  executed,
+  blockedNotVerifiedParentMode,
+  blockedOfflineOrUnverified,
+  blockedMembershipRevoked,
+  blockedScopeInvalidated,
+  abortedMidSweepScopeInvalidated,
+  blockedCorruptLedger,
+}
+
 /// Aggregate result of sweeping pending GC tickets from `pending_evidence_gc_v1`.
 final class GcSweepSummary {
   const GcSweepSummary({
     required this.results,
+    this.gateStatus = GcSweepGateStatus.executed,
+    this.authorizedFamilyId,
+    this.authorizedActorUserId,
     this.ticketsProcessed = 0,
     this.deletedCount = 0,
     this.alreadyAbsentCount = 0,
     this.deferredCapacityBlockedCount = 0,
+    this.deferredScopeInvalidatedCount = 0,
+    this.skippedScopeMismatchCount = 0,
+    this.alreadyClaimedByConcurrentWorkerCount = 0,
     this.preservedConservativeCount = 0,
     this.failedCount = 0,
+    this.reason,
   });
 
   static const GcSweepSummary empty = GcSweepSummary(results: []);
 
   final List<EvidenceGcExecutionResult> results;
+  final GcSweepGateStatus gateStatus;
+  final String? authorizedFamilyId;
+  final String? authorizedActorUserId;
   final int ticketsProcessed;
   final int deletedCount;
   final int alreadyAbsentCount;
   final int deferredCapacityBlockedCount;
+  final int deferredScopeInvalidatedCount;
+  final int skippedScopeMismatchCount;
+  final int alreadyClaimedByConcurrentWorkerCount;
   final int preservedConservativeCount;
   final int failedCount;
+  final String? reason;
 }
 
 /// Immutable scope token captured synchronously from `SessionLifecycleController`
@@ -275,7 +302,12 @@ abstract interface class ManualRecoveryArbiterPort {
     Future<void> Function()? onAfterGuardBeforeCommit,
   });
 
-  Future<GcSweepSummary> runPendingEvidenceGcSweep();
+  Future<GcSweepSummary> runPendingEvidenceGcSweep({
+    Future<void> Function(EvidenceGcTicketV1 ticket)? onBeforeTicketForTest,
+    Future<void> Function(EvidenceGcTicketV1 ticket)? onPreUnlinkForTest,
+    Future<void> Function(EvidenceGcTicketV1 ticket)?
+    onAfterUnlinkBeforeFinalizeForTest,
+  });
 
   ExportScopeToken? captureVerifiedExportScope();
 

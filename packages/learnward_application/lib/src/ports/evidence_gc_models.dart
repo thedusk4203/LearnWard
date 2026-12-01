@@ -296,8 +296,12 @@ enum EvidenceGcTicketStatus {
 }
 
 /// Durable typed GC ticket stored in `local_metadata_entries['pending_evidence_gc_v1']`
-/// (`C1-I13`, `C1-I14`, `R44-01`, `R44-02`, `R44-05`).
+/// (`C1-I13`, `C1-I14`, `R44-01`, `R44-02`, `R44-05`, `R46-01`).
 final class EvidenceGcTicketV1 {
+  /// Default durable ownership lease duration for an `unlinking_in_progress`
+  /// ticket claim (`R46-01`).
+  static const Duration defaultClaimLeaseDuration = Duration(minutes: 5);
+
   const EvidenceGcTicketV1({
     required this.ticketId,
     required this.confinedRelativePath,
@@ -313,6 +317,11 @@ final class EvidenceGcTicketV1 {
     required this.createdAtUtc,
     this.attemptCount = 0,
     this.lastAttemptAtUtc,
+    this.claimOwnerWorkerId,
+    this.claimProcessBootId,
+    this.claimLeaseToken,
+    this.claimFencingEpoch = 0,
+    this.claimExpiresAtUtc,
   });
 
   final String ticketId;
@@ -330,6 +339,35 @@ final class EvidenceGcTicketV1 {
   final int attemptCount;
   final DateTime? lastAttemptAtUtc;
 
+  /// Durable unique worker instance ID holding the active `unlinking_in_progress`
+  /// claim (`R46-01`).
+  final String? claimOwnerWorkerId;
+
+  /// Durable process/runtime boot ID of the worker holding the claim (`R46-01`).
+  final String? claimProcessBootId;
+
+  /// Unique per-claim lease token paired with [claimFencingEpoch] (`R46-01`).
+  final String? claimLeaseToken;
+
+  /// Strictly monotonic fencing epoch incremented on every SQLite CAS claim or
+  /// post-crash takeover (`R46-01`). Preserved monotonically across reverts.
+  final int claimFencingEpoch;
+
+  /// Durable UTC lease expiration timestamp for the active claim (`R46-01`).
+  final DateTime? claimExpiresAtUtc;
+
+  /// Whether this ticket carries complete, verifiable durable claim ownership
+  /// metadata required to evaluate safe concurrency vs post-crash recovery.
+  bool get hasCompleteClaimOwnership =>
+      claimOwnerWorkerId != null &&
+      claimOwnerWorkerId!.trim().isNotEmpty &&
+      claimProcessBootId != null &&
+      claimProcessBootId!.trim().isNotEmpty &&
+      claimLeaseToken != null &&
+      claimLeaseToken!.trim().isNotEmpty &&
+      claimExpiresAtUtc != null &&
+      claimFencingEpoch > 0;
+
   EvidencePathIdentity get pathIdentity => EvidencePathIdentity(
     confinedRelativePath: confinedRelativePath,
     canonicalAbsolutePath: canonicalAbsolutePath,
@@ -342,6 +380,12 @@ final class EvidenceGcTicketV1 {
     bool? retirementSlotReserved,
     int? attemptCount,
     DateTime? lastAttemptAtUtc,
+    String? claimOwnerWorkerId,
+    String? claimProcessBootId,
+    String? claimLeaseToken,
+    int? claimFencingEpoch,
+    DateTime? claimExpiresAtUtc,
+    bool clearClaimOwnership = false,
   }) {
     return EvidenceGcTicketV1(
       ticketId: ticketId,
@@ -359,6 +403,19 @@ final class EvidenceGcTicketV1 {
       createdAtUtc: createdAtUtc,
       attemptCount: attemptCount ?? this.attemptCount,
       lastAttemptAtUtc: lastAttemptAtUtc ?? this.lastAttemptAtUtc,
+      claimOwnerWorkerId: clearClaimOwnership
+          ? null
+          : (claimOwnerWorkerId ?? this.claimOwnerWorkerId),
+      claimProcessBootId: clearClaimOwnership
+          ? null
+          : (claimProcessBootId ?? this.claimProcessBootId),
+      claimLeaseToken: clearClaimOwnership
+          ? null
+          : (claimLeaseToken ?? this.claimLeaseToken),
+      claimFencingEpoch: claimFencingEpoch ?? this.claimFencingEpoch,
+      claimExpiresAtUtc: clearClaimOwnership
+          ? null
+          : (claimExpiresAtUtc ?? this.claimExpiresAtUtc),
     );
   }
 
@@ -377,6 +434,11 @@ final class EvidenceGcTicketV1 {
     'createdAtUtc': createdAtUtc.toUtc().toIso8601String(),
     'attemptCount': attemptCount,
     'lastAttemptAtUtc': lastAttemptAtUtc?.toUtc().toIso8601String(),
+    'claimOwnerWorkerId': claimOwnerWorkerId,
+    'claimProcessBootId': claimProcessBootId,
+    'claimLeaseToken': claimLeaseToken,
+    'claimFencingEpoch': claimFencingEpoch,
+    'claimExpiresAtUtc': claimExpiresAtUtc?.toUtc().toIso8601String(),
   };
 
   static EvidenceGcTicketV1 fromJson(Map<String, dynamic> json) {
@@ -433,6 +495,38 @@ final class EvidenceGcTicketV1 {
         ? null
         : DateTime.parse(lastAttemptRaw as String).toUtc();
 
+    final claimOwnerWorkerId = _optionalNonEmptyString(
+      json,
+      'claimOwnerWorkerId',
+    );
+    final claimProcessBootId = _optionalNonEmptyString(
+      json,
+      'claimProcessBootId',
+    );
+    final claimLeaseToken = _optionalNonEmptyString(json, 'claimLeaseToken');
+    final claimFencingRaw = json['claimFencingEpoch'];
+    final int claimFencingEpoch;
+    if (claimFencingRaw == null) {
+      claimFencingEpoch = 0;
+    } else if (claimFencingRaw is int && claimFencingRaw >= 0) {
+      claimFencingEpoch = claimFencingRaw;
+    } else {
+      throw const FormatException(
+        'claimFencingEpoch must be a non-negative integer.',
+      );
+    }
+    final claimExpiresRaw = json['claimExpiresAtUtc'];
+    final DateTime? claimExpiresAtUtc;
+    if (claimExpiresRaw == null) {
+      claimExpiresAtUtc = null;
+    } else if (claimExpiresRaw is String && claimExpiresRaw.trim().isNotEmpty) {
+      claimExpiresAtUtc = DateTime.parse(claimExpiresRaw).toUtc();
+    } else {
+      throw const FormatException(
+        'claimExpiresAtUtc must be an ISO-8601 string or null.',
+      );
+    }
+
     final validatedRelative =
         EvidencePathNormalizer.extractConfinedRelativePath(
           '/${EvidencePathNormalizer.managedDirSegment}/$confinedRelativePath',
@@ -460,6 +554,11 @@ final class EvidenceGcTicketV1 {
       createdAtUtc: createdAtUtc,
       attemptCount: attemptCount,
       lastAttemptAtUtc: lastAttemptAtUtc,
+      claimOwnerWorkerId: claimOwnerWorkerId,
+      claimProcessBootId: claimProcessBootId,
+      claimLeaseToken: claimLeaseToken,
+      claimFencingEpoch: claimFencingEpoch,
+      claimExpiresAtUtc: claimExpiresAtUtc,
     );
   }
 }
@@ -1120,6 +1219,15 @@ String _requireNonEmptyString(Map<String, dynamic> json, String key) {
   final value = json[key];
   if (value is! String || value.trim().isEmpty) {
     throw FormatException('$key must be a non-empty string.');
+  }
+  return value.trim();
+}
+
+String? _optionalNonEmptyString(Map<String, dynamic> json, String key) {
+  final value = json[key];
+  if (value == null) return null;
+  if (value is! String || value.trim().isEmpty) {
+    throw FormatException('$key must be a non-empty string or null.');
   }
   return value.trim();
 }

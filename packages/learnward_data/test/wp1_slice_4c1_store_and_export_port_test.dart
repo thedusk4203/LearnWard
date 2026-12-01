@@ -215,6 +215,40 @@ void main() {
         ],
       );
 
+      // R46-01: Verify durable ownership/fencing fields roundtrip and validate strictly.
+      final claimed = active.tickets.first.copyWith(
+        status: EvidenceGcTicketStatus.unlinkingInProgress,
+        claimOwnerWorkerId: 'gcw_boot1_1',
+        claimProcessBootId: 'boot1',
+        claimLeaseToken: 'gcl_tok1',
+        claimFencingEpoch: 3,
+        claimExpiresAtUtc: nowUtc.add(const Duration(minutes: 5)),
+      );
+      expect(claimed.hasCompleteClaimOwnership, isTrue);
+      final parsedClaimed = EvidenceGcTicketV1.fromJson(claimed.toJson());
+      expect(parsedClaimed.claimOwnerWorkerId, equals('gcw_boot1_1'));
+      expect(parsedClaimed.claimProcessBootId, equals('boot1'));
+      expect(parsedClaimed.claimLeaseToken, equals('gcl_tok1'));
+      expect(parsedClaimed.claimFencingEpoch, equals(3));
+      expect(
+        parsedClaimed.claimExpiresAtUtc,
+        equals(nowUtc.add(const Duration(minutes: 5))),
+      );
+      final cleared = parsedClaimed.copyWith(
+        status: EvidenceGcTicketStatus.tombstonedPendingUnlink,
+        clearClaimOwnership: true,
+      );
+      expect(cleared.hasCompleteClaimOwnership, isFalse);
+      expect(cleared.claimOwnerWorkerId, isNull);
+      expect(cleared.claimFencingEpoch, equals(3));
+      expect(
+        () => EvidenceGcTicketV1.fromJson({
+          ...claimed.toJson(),
+          'claimFencingEpoch': -1,
+        }),
+        throwsFormatException,
+      );
+
       // R=1, A=1 => R+A=2 == maxRetiredEntries => active ticket t-2 is guaranteed,
       // but a 3rd candidate p3.jpg cannot reserve a slot.
       expect(

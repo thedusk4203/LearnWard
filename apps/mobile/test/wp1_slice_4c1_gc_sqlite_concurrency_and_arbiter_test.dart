@@ -643,8 +643,18 @@ void main() {
       );
       expect(File(racePath).existsSync(), isFalse);
 
-      // 5. Simulated process crash BETWEEN File.deleteSync() and L3 finalization + DB reopen!
-      final crashPath = await fileStore.saveDurableEvidence(
+      // 5. Simulated genuine process crash BETWEEN File.deleteSync() and L3 finalization + DB reopen!
+      final crashSession1 = GcRuntimeSession.createForSimulatedProcess(
+        bootId: 'boot-c131-crash-1',
+      );
+      addTearDown(crashSession1.disposeForSimulatedProcessExit);
+      final crashStore1 = DefaultLocalEvidenceFileStore(
+        baseDirectory: tempDir,
+        clock: () => nowUtc,
+        gcRuntimeSession: crashSession1,
+      );
+
+      final crashPath = await crashStore1.saveDurableEvidence(
         localDraftId: 'd-crash-l3',
         bytes: _jpegBytes(33),
         mediaType: 'image/jpeg',
@@ -667,7 +677,7 @@ void main() {
       );
       final crashTicketId = abandonCrash.mintedTicketIds.single;
 
-      final crashRes = await fileStore.executeCommittedGcTicket(
+      final crashRes = await crashStore1.executeCommittedGcTicket(
         ticketId: crashTicketId,
         metadataStore: db1,
         draftStore: db1,
@@ -678,11 +688,34 @@ void main() {
       expect(crashRes.status, equals(EvidenceGcExecutionStatus.deletionFailed));
       expect(File(crashPath).existsSync(), isFalse);
 
-      // Close both DB connections to simulate full process death & restart.
+      // While crashSession1 is STILL alive (no process restart yet), another
+      // worker MUST NOT assume crashSession1 died just from `unlinking_in_progress`.
+      final prematureTakeover = await fileStore2.executeCommittedGcTicket(
+        ticketId: crashTicketId,
+        metadataStore: db2,
+        draftStore: db2,
+      );
+      expect(
+        prematureTakeover.status,
+        equals(EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker),
+      );
+
+      // Close both DB connections AND terminate crashSession1 to simulate genuine
+      // OS process death & restart.
       await db1.close();
       await db2.close();
+      crashSession1.disposeForSimulatedProcessExit();
 
-      final reopened = trackDb(_openHardenedDb(sqliteFile, fileStore));
+      final restartSession2 = GcRuntimeSession.createForSimulatedProcess(
+        bootId: 'boot-c131-restart-2',
+      );
+      addTearDown(restartSession2.disposeForSimulatedProcessExit);
+      final restartStore2 = DefaultLocalEvidenceFileStore(
+        baseDirectory: tempDir,
+        clock: () => nowUtc,
+        gcRuntimeSession: restartSession2,
+      );
+      final reopened = trackDb(_openHardenedDb(sqliteFile, restartStore2));
 
       // Ticket MUST remain unlinking_in_progress blocking writers after restart!
       final pendingAfterRestart = PendingEvidenceGcV1.parseOrEmpty(
@@ -691,6 +724,10 @@ void main() {
       expect(
         pendingAfterRestart.findByTicketId(crashTicketId)?.status,
         equals(EvidenceGcTicketStatus.unlinkingInProgress),
+      );
+      expect(
+        pendingAfterRestart.findByTicketId(crashTicketId)?.claimFencingEpoch,
+        equals(1),
       );
       await expectLater(
         () => reopened.saveLocalDraft(
@@ -709,12 +746,12 @@ void main() {
         ),
       );
 
-      // Restart recovery executes ticket idempotently -> alreadyAbsent + retired!
-      final recovered = await fileStore.executeCommittedGcTicket(
+      // Genuine restarted process proves old boot dead via unlocked crash lockfile,
+      // takes over via fenced SQLite CAS, and completes idempotently -> alreadyAbsent + retired!
+      final recovered = await restartStore2.executeCommittedGcTicket(
         ticketId: crashTicketId,
         metadataStore: reopened,
         draftStore: reopened,
-        allowResumeInProgress: true,
       );
       expect(recovered.status, equals(EvidenceGcExecutionStatus.alreadyAbsent));
       expect(recovered.retired, isTrue);
@@ -1481,25 +1518,38 @@ void main() {
         SessionLifecycleController controller,
         FakeAuthSessionPort authPort,
         void Function(ContainmentVerificationOutcome outcome) setVerifyOutcome,
+        void Function() refreshAuthState,
       })
     >
-    bootParentMode() async {
+    bootParentMode({
+      AppDatabase? overrideDb,
+      DefaultLocalEvidenceFileStore? overrideFileStore,
+      String actorUserId = 'adult-a',
+      String sessionGeneration = 'adult-a:1',
+      Family? initialFamily,
+      List<Family>? verifiedFamilies,
+      DateTime Function()? clockOverride,
+    }) async {
+      final effectiveDb = overrideDb ?? db;
+      final effectiveFileStore = overrideFileStore ?? fileStore;
+      final effectiveClock = clockOverride ?? () => nowUtc;
+      final activeFam = initialFamily ?? familyA;
+      final fams = verifiedFamilies ?? [familyA, familyB];
       final authPort = FakeAuthSessionPort(
-        clock: FixedClock(nowUtc),
+        clock: FixedClock(effectiveClock()),
         initialContext: ValidatedActorContext(
-          userId: 'adult-a',
-          sessionGeneration: 'adult-a:1',
-          observedAt: nowUtc,
+          userId: actorUserId,
+          sessionGeneration: sessionGeneration,
+          observedAt: effectiveClock(),
           role: 'owner',
         ),
       );
       ContainmentVerificationOutcome nextOutcome = AuthorizedActiveAdult(
         verifiedRole: VerifiedAdultRole.owner,
-        verifiedFamily: familyA,
-        verifiedFamilies: [familyA, familyB],
+        verifiedFamily: activeFam,
+        verifiedFamilies: fams,
         verifiedRolesByFamilyId: {
-          familyA.id.value: VerifiedAdultRole.owner,
-          familyB.id.value: VerifiedAdultRole.owner,
+          for (final f in fams) f.id.value: VerifiedAdultRole.owner,
         },
       );
 
@@ -1509,7 +1559,7 @@ void main() {
 
       final container = ProviderContainer(
         overrides: [
-          appClockProvider.overrideWithValue(() => nowUtc),
+          appClockProvider.overrideWithValue(effectiveClock),
           appConfigProvider.overrideWithValue(
             const AppConfig(
               environment: AppEnvironment.production,
@@ -1518,19 +1568,19 @@ void main() {
             ),
           ),
           authSessionStateProvider.overrideWith((ref) {
-            final gen = authPort.currentSessionGeneration;
-            if (gen == null) {
+            final ctx = authPort.currentContext;
+            if (ctx == null) {
               return const AuthSessionState(isFailClosedInvalidated: true);
             }
             return AuthSessionState(
-              actorUserId: 'adult-a',
-              sessionGeneration: gen,
+              actorUserId: ctx.userId,
+              sessionGeneration: ctx.sessionGeneration,
             );
           }),
-          localEvidenceFileStoreProvider.overrideWithValue(fileStore),
-          localMetadataStoreProvider.overrideWithValue(db),
-          localDraftStoreProvider.overrideWithValue(db),
-          pendingRewardCommandStoreProvider.overrideWithValue(db),
+          localEvidenceFileStoreProvider.overrideWithValue(effectiveFileStore),
+          localMetadataStoreProvider.overrideWithValue(effectiveDb),
+          localDraftStoreProvider.overrideWithValue(effectiveDb),
+          pendingRewardCommandStoreProvider.overrideWithValue(effectiveDb),
           authSessionPortProvider.overrideWithValue(authPort),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
           growthRepositoryProvider.overrideWithValue(
@@ -1541,8 +1591,8 @@ void main() {
           ),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(
-              db,
-              clock: FixedClock(nowUtc),
+              effectiveDb,
+              clock: FixedClock(effectiveClock()),
               minIterations: 1000,
               configuredIterations: 1000,
               runInIsolate: false,
@@ -1562,6 +1612,7 @@ void main() {
         controller: controller,
         authPort: authPort,
         setVerifyOutcome: (ContainmentVerificationOutcome o) => nextOutcome = o,
+        refreshAuthState: () => container.invalidate(authSessionStateProvider),
       );
     }
 
@@ -1689,7 +1740,7 @@ void main() {
       expect(harness.controller.captureVerifiedExportScope(), isNull);
     });
 
-    test('C1-24: Barrier 1 rollback (0 deletes, 0 tickets, 0 unlinks) and Barrier 2 commit-wins with deferred GC sweep', () async {
+    test('C1-24: Barrier 1 rollback (0 deletes, 0 tickets, 0 unlinks) and Barrier 2 commit-wins with deferred GC preserved across sign-out until authorized recovery', () async {
       // --- Barrier 1 ---
       final h1 = await bootParentMode();
       addTearDown(h1.container.dispose);
@@ -1746,6 +1797,8 @@ void main() {
         expectedDraft: b2Expected,
         reason: DraftAbandonmentReason.editableDraftByOriginalActor,
         onAfterGuardBeforeCommit: () async {
+          h2.authPort.signOut();
+          h2.refreshAuthState();
           h2.controller.applyContainmentInvalidation(
             targetStatus: ColdStartContainmentStatus.unauthenticated,
             reason: 'barrier2_sign_out',
@@ -1767,8 +1820,46 @@ void main() {
         equals(1),
       );
 
-      // Next safe GC sweep executes the durable ticket cleanly and retires path.
+      // R46-02: Sweep attempted while signed out MUST be rejected/deferred;
+      // evidence file and pending ticket remain durably preserved!
+      final blockedSignedOutSweep = await h2.controller
+          .runPendingEvidenceGcSweep();
+      expect(
+        blockedSignedOutSweep.gateStatus,
+        equals(GcSweepGateStatus.blockedNotVerifiedParentMode),
+      );
+      expect(blockedSignedOutSweep.ticketsProcessed, equals(0));
+      expect(blockedSignedOutSweep.deletedCount, equals(0));
+      expect(File(b2Photo).existsSync(), isTrue);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+        ).tickets.length,
+        equals(1),
+      );
+
+      // Subsequent genuinely safe, authorized recovery context: Adult A signs
+      // back in and re-verifies Parent Mode for Family A.
+      h2.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-a',
+          sessionGeneration: 'adult-a:2',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h2.refreshAuthState();
+      await h2.controller.rehydrate();
+      expect(
+        h2.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+
+      // Authorized GC sweep now executes the durable ticket cleanly and retires path.
       final sweep = await h2.controller.runPendingEvidenceGcSweep();
+      expect(sweep.gateStatus, equals(GcSweepGateStatus.executed));
+      expect(sweep.authorizedFamilyId, equals('fam-a'));
+      expect(sweep.authorizedActorUserId, equals('adult-a'));
       expect(sweep.deletedCount, equals(1));
       expect(File(b2Photo).existsSync(), isFalse);
       expect(
@@ -1781,6 +1872,726 @@ void main() {
         RetiredEvidencePathsV1.parseOrEmpty(
           await db.readMetadata(EvidenceGcMetadataKeys.retiredEvidencePathsV1),
         ).matchesIdentity(EvidencePathNormalizer.normalize(b2Photo)),
+        isTrue,
+      );
+    });
+
+    test('R46-01: cross-connection live worker vs runPendingEvidenceGcSweep, live multi-process exclusion, genuine simulated process restart recovery, stale lease fencing & malformed ticket fail-closed', () async {
+      // --- Part 1: Two independent AppDatabase connections + two independent DefaultLocalEvidenceFileStore instances ---
+      final db1 = _openHardenedDb(sqliteFile, fileStore);
+      addTearDown(db1.close);
+      final fileStore2 = DefaultLocalEvidenceFileStore(
+        baseDirectory: tempDir,
+        clock: () => nowUtc,
+      );
+      final db2 = _openHardenedDb(sqliteFile, fileStore2);
+      addTearDown(db2.close);
+
+      final livePath = await fileStore.saveDurableEvidence(
+        localDraftId: 'd-r4601-live',
+        bytes: _jpegBytes(101),
+        mediaType: 'image/jpeg',
+      );
+      await db1.saveLocalDraft(
+        _buildDraft(
+          id: 'd-r4601-live',
+          nowUtc: nowUtc,
+          localPhotoPath: livePath,
+        ),
+      );
+      final abandonLive = await db1.abandonDraftAtomicallyWithGc(
+        localDraftId: 'd-r4601-live',
+        verifiedFamilyId: 'fam-a',
+        authenticatedActorId: 'adult-a',
+        expectedDraft: (await db1.getLocalDraft('d-r4601-live'))!,
+        reason: DraftAbandonmentReason.editableDraftByOriginalActor,
+        commitFenceEpoch: 1,
+        now: nowUtc,
+      );
+      final liveTicketId = abandonLive.mintedTicketIds.single;
+
+      // W1 claims ticket on db1/fileStore and pauses BEFORE physical unlink.
+      final w1Claimed = Completer<void>();
+      final releaseW1 = Completer<void>();
+      var physicalUnlinkCount = 0;
+      final w1Future = fileStore.executeCommittedGcTicket(
+        ticketId: liveTicketId,
+        metadataStore: db1,
+        draftStore: db1,
+        onPreUnlinkForTest: (_) async {
+          w1Claimed.complete();
+          await releaseW1.future;
+        },
+        unlinkFileOverrideForTest: (path) async {
+          physicalUnlinkCount++;
+          File(path).deleteSync();
+        },
+      );
+      await w1Claimed.future;
+
+      final midPending = PendingEvidenceGcV1.parseOrEmpty(
+        await db2.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+      );
+      final midTicket = midPending.findByTicketId(liveTicketId)!;
+      expect(
+        midTicket.status,
+        equals(EvidenceGcTicketStatus.unlinkingInProgress),
+      );
+      expect(midTicket.hasCompleteClaimOwnership, isTrue);
+      expect(midTicket.claimFencingEpoch, equals(1));
+      final w1OwnerId = midTicket.claimOwnerWorkerId!;
+
+      // W2 starts authorized runPendingEvidenceGcSweep() via db2 + fileStore2 while W1 is still alive!
+      final hW2 = await bootParentMode(
+        overrideDb: db2,
+        overrideFileStore: fileStore2,
+      );
+      addTearDown(hW2.container.dispose);
+
+      final w2Sweep = await hW2.controller.runPendingEvidenceGcSweep();
+      expect(w2Sweep.gateStatus, equals(GcSweepGateStatus.executed));
+      expect(w2Sweep.deletedCount, equals(0));
+      expect(w2Sweep.alreadyAbsentCount, equals(0));
+      expect(w2Sweep.alreadyClaimedByConcurrentWorkerCount, equals(1));
+      // File MUST NOT be unlinked and W1's ticket ownership MUST remain intact!
+      expect(File(livePath).existsSync(), isTrue);
+      expect(physicalUnlinkCount, equals(0));
+      final afterW2Ticket = PendingEvidenceGcV1.parseOrEmpty(
+        await db2.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+      ).findByTicketId(liveTicketId)!;
+      expect(afterW2Ticket.claimOwnerWorkerId, equals(w1OwnerId));
+      expect(afterW2Ticket.claimFencingEpoch, equals(1));
+
+      // Even a second simulated live process (different GcRuntimeSession) MUST NOT
+      // take over while W1's session is alive!
+      final separateLiveSession = GcRuntimeSession.createForSimulatedProcess(
+        bootId: 'boot-r4601-other-live-proc',
+      );
+      addTearDown(separateLiveSession.disposeForSimulatedProcessExit);
+      final separateLiveStore = DefaultLocalEvidenceFileStore(
+        baseDirectory: tempDir,
+        clock: () => nowUtc,
+        gcRuntimeSession: separateLiveSession,
+      );
+      final hW3 = await bootParentMode(
+        overrideDb: db2,
+        overrideFileStore: separateLiveStore,
+      );
+      addTearDown(hW3.container.dispose);
+      final w3Sweep = await hW3.controller.runPendingEvidenceGcSweep();
+      expect(w3Sweep.deletedCount, equals(0));
+      expect(w3Sweep.alreadyClaimedByConcurrentWorkerCount, equals(1));
+      expect(File(livePath).existsSync(), isTrue);
+
+      // Release W1 -> verify EXACTLY ONE valid GC completion and permanent retirement!
+      releaseW1.complete();
+      final w1Res = await w1Future;
+      expect(w1Res.status, equals(EvidenceGcExecutionStatus.deleted));
+      expect(w1Res.retired, isTrue);
+      expect(physicalUnlinkCount, equals(1));
+      expect(File(livePath).existsSync(), isFalse);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await db2.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+        ).tickets,
+        isEmpty,
+      );
+      expect(
+        RetiredEvidencePathsV1.parseOrEmpty(
+          await db2.readMetadata(EvidenceGcMetadataKeys.retiredEvidencePathsV1),
+        ).matchesIdentity(EvidencePathNormalizer.normalize(livePath)),
+        isTrue,
+      );
+
+      // --- Part 2: Genuine simulated process restart recovery (both crash AFTER unlink before L3, and crash BEFORE unlink) ---
+      final proc1 = GcRuntimeSession.createForSimulatedProcess(
+        bootId: 'boot-r4601-proc1',
+      );
+      final proc1Store = DefaultLocalEvidenceFileStore(
+        baseDirectory: tempDir,
+        clock: () => nowUtc,
+        gcRuntimeSession: proc1,
+      );
+      final proc1Db = _openHardenedDb(sqliteFile, proc1Store);
+
+      final pAfterUnlink = await proc1Store.saveDurableEvidence(
+        localDraftId: 'd-r4601-crash-after',
+        bytes: _jpegBytes(102),
+        mediaType: 'image/jpeg',
+      );
+      final pBeforeUnlink = await proc1Store.saveDurableEvidence(
+        localDraftId: 'd-r4601-crash-before',
+        bytes: _jpegBytes(103),
+        mediaType: 'image/jpeg',
+      );
+      await proc1Db.saveLocalDraft(
+        _buildDraft(
+          id: 'd-r4601-crash-after',
+          nowUtc: nowUtc,
+          localPhotoPath: pAfterUnlink,
+        ),
+      );
+      await proc1Db.saveLocalDraft(
+        _buildDraft(
+          id: 'd-r4601-crash-before',
+          nowUtc: nowUtc,
+          localPhotoPath: pBeforeUnlink,
+        ),
+      );
+      final abAfter = await proc1Db.abandonDraftAtomicallyWithGc(
+        localDraftId: 'd-r4601-crash-after',
+        verifiedFamilyId: 'fam-a',
+        authenticatedActorId: 'adult-a',
+        expectedDraft: (await proc1Db.getLocalDraft('d-r4601-crash-after'))!,
+        reason: DraftAbandonmentReason.editableDraftByOriginalActor,
+        commitFenceEpoch: 2,
+        now: nowUtc,
+      );
+      final abBefore = await proc1Db.abandonDraftAtomicallyWithGc(
+        localDraftId: 'd-r4601-crash-before',
+        verifiedFamilyId: 'fam-a',
+        authenticatedActorId: 'adult-a',
+        expectedDraft: (await proc1Db.getLocalDraft('d-r4601-crash-before'))!,
+        reason: DraftAbandonmentReason.editableDraftByOriginalActor,
+        commitFenceEpoch: 2,
+        now: nowUtc,
+      );
+
+      // Simulate crash AFTER physical unlink before L3 finalization.
+      final crashAfterRes = await proc1Store.executeCommittedGcTicket(
+        ticketId: abAfter.mintedTicketIds.single,
+        metadataStore: proc1Db,
+        draftStore: proc1Db,
+        onAfterUnlinkBeforeFinalizeForTest: (_) async {
+          throw StateError('Simulated SIGKILL after unlink before L3');
+        },
+      );
+      expect(
+        crashAfterRes.status,
+        equals(EvidenceGcExecutionStatus.deletionFailed),
+      );
+      expect(File(pAfterUnlink).existsSync(), isFalse);
+
+      // Simulate crash BEFORE physical unlink while ticket is unlinking_in_progress.
+      final crashBeforeRes = await proc1Store.executeCommittedGcTicket(
+        ticketId: abBefore.mintedTicketIds.single,
+        metadataStore: proc1Db,
+        draftStore: proc1Db,
+        onPreUnlinkForTest: (_) async {
+          throw StateError('Simulated SIGKILL before unlink');
+        },
+      );
+      expect(
+        crashBeforeRes.status,
+        equals(EvidenceGcExecutionStatus.deletionFailed),
+      );
+      expect(File(pBeforeUnlink).existsSync(), isTrue);
+
+      // Terminate process 1 cleanly (simulating OS kernel releasing process locks).
+      await proc1Db.close();
+      proc1.disposeForSimulatedProcessExit();
+
+      // Genuine process restart with brand-new boot session!
+      final proc2 = GcRuntimeSession.createForSimulatedProcess(
+        bootId: 'boot-r4601-proc2',
+      );
+      addTearDown(proc2.disposeForSimulatedProcessExit);
+      final proc2Store = DefaultLocalEvidenceFileStore(
+        baseDirectory: tempDir,
+        clock: () => nowUtc,
+        gcRuntimeSession: proc2,
+      );
+      final proc2Db = _openHardenedDb(sqliteFile, proc2Store);
+      addTearDown(proc2Db.close);
+
+      final hRestarted = await bootParentMode(
+        overrideDb: proc2Db,
+        overrideFileStore: proc2Store,
+      );
+      addTearDown(hRestarted.container.dispose);
+
+      final restartSweep = await hRestarted.controller
+          .runPendingEvidenceGcSweep();
+      expect(restartSweep.gateStatus, equals(GcSweepGateStatus.executed));
+      expect(restartSweep.alreadyAbsentCount, equals(1));
+      expect(restartSweep.deletedCount, equals(1));
+      expect(File(pAfterUnlink).existsSync(), isFalse);
+      expect(File(pBeforeUnlink).existsSync(), isFalse);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await proc2Db.readMetadata(
+            EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+          ),
+        ).tickets,
+        isEmpty,
+      );
+      final retiredAfterRestart = RetiredEvidencePathsV1.parseOrEmpty(
+        await proc2Db.readMetadata(
+          EvidenceGcMetadataKeys.retiredEvidencePathsV1,
+        ),
+      );
+      expect(
+        retiredAfterRestart.matchesIdentity(
+          EvidencePathNormalizer.normalize(pAfterUnlink),
+        ),
+        isTrue,
+      );
+      expect(
+        retiredAfterRestart.matchesIdentity(
+          EvidencePathNormalizer.normalize(pBeforeUnlink),
+        ),
+        isTrue,
+      );
+
+      // --- Part 3: Malformed in-progress ticket lacking durable ownership metadata fails closed ---
+      final orphanPath = await proc2Store.saveDurableEvidence(
+        localDraftId: 'd-r4601-no-owner',
+        bytes: _jpegBytes(104),
+        mediaType: 'image/jpeg',
+      );
+      final orphanId = (await proc2Store.inspectManagedPathForGc(orphanPath))!;
+      final malformedTicket = EvidenceGcTicketV1(
+        ticketId: 't-r4601-missing-ownership',
+        confinedRelativePath: orphanId.confinedRelativePath!,
+        canonicalAbsolutePath: orphanId.canonicalAbsolutePath,
+        resolvedAbsolutePath: orphanId.resolvedAbsolutePath,
+        sourceDraftId: 'd-r4601-no-owner',
+        sourceFamilyId: 'fam-a',
+        abandonedByActorUserId: 'adult-a',
+        commitFenceEpoch: 3,
+        abandonmentAuditId: 'audit-orphan',
+        status: EvidenceGcTicketStatus.unlinkingInProgress,
+        retirementSlotReserved: true,
+        createdAtUtc: nowUtc,
+      );
+      await proc2Db.writeMetadata(
+        key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+        value: PendingEvidenceGcV1(tickets: [malformedTicket]).toJsonString(),
+        updatedAt: nowUtc,
+      );
+      final malformedSweep = await hRestarted.controller
+          .runPendingEvidenceGcSweep();
+      expect(malformedSweep.deletedCount, equals(0));
+      expect(malformedSweep.preservedConservativeCount, equals(1));
+      expect(File(orphanPath).existsSync(), isTrue);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await proc2Db.readMetadata(
+            EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+          ),
+        ).findByTicketId('t-r4601-missing-ownership'),
+        isNotNull,
+      );
+
+      // --- Part 4: Expired stale lease takeover (no lockfile) + W1 pre-unlink fencing abort ---
+      var mutableNow = nowUtc;
+      final staleSession = GcRuntimeSession.createForSimulatedProcess(
+        bootId: 'boot-r4601-stale-dead',
+      );
+      staleSession
+          .disposeForSimulatedProcessExit(); // Dead boot with no lockfile
+      final leasePath = await proc2Store.saveDurableEvidence(
+        localDraftId: 'd-r4601-lease-exp',
+        bytes: _jpegBytes(105),
+        mediaType: 'image/jpeg',
+      );
+      final leaseId = (await proc2Store.inspectManagedPathForGc(leasePath))!;
+      final staleExpiredTicket = EvidenceGcTicketV1(
+        ticketId: 't-r4601-expired-lease',
+        confinedRelativePath: leaseId.confinedRelativePath!,
+        canonicalAbsolutePath: leaseId.canonicalAbsolutePath,
+        resolvedAbsolutePath: leaseId.resolvedAbsolutePath,
+        sourceDraftId: 'd-r4601-lease-exp',
+        sourceFamilyId: 'fam-a',
+        abandonedByActorUserId: 'adult-a',
+        commitFenceEpoch: 4,
+        abandonmentAuditId: 'audit-lease',
+        status: EvidenceGcTicketStatus.unlinkingInProgress,
+        retirementSlotReserved: true,
+        createdAtUtc: nowUtc,
+        attemptCount: 1,
+        lastAttemptAtUtc: nowUtc,
+        claimOwnerWorkerId: 'gcw_dead_1',
+        claimProcessBootId: staleSession.bootId,
+        claimLeaseToken: 'gcl_dead_token',
+        claimFencingEpoch: 1,
+        claimExpiresAtUtc: nowUtc.add(const Duration(minutes: 5)),
+      );
+      await proc2Db.writeMetadata(
+        key: EvidenceGcMetadataKeys.pendingEvidenceGcV1,
+        value: PendingEvidenceGcV1(tickets: [staleExpiredTicket])
+            .toJsonString(),
+        updatedAt: nowUtc,
+      );
+
+      final clockStore = DefaultLocalEvidenceFileStore(
+        baseDirectory: tempDir,
+        clock: () => mutableNow,
+        gcRuntimeSession: proc2,
+      );
+      // Before expiry (no crash lockfile): CANNOT prove prior worker dead -> fail closed!
+      final beforeExpiryRes = await clockStore.executeCommittedGcTicket(
+        ticketId: 't-r4601-expired-lease',
+        metadataStore: proc2Db,
+        draftStore: proc2Db,
+      );
+      expect(
+        beforeExpiryRes.status,
+        equals(EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker),
+      );
+      expect(File(leasePath).existsSync(), isTrue);
+
+      // Advance clock past durable lease expiry -> safe fenced takeover succeeds!
+      mutableNow = nowUtc.add(const Duration(minutes: 6));
+      final afterExpiryRes = await clockStore.executeCommittedGcTicket(
+        ticketId: 't-r4601-expired-lease',
+        metadataStore: proc2Db,
+        draftStore: proc2Db,
+      );
+      expect(afterExpiryRes.status, equals(EvidenceGcExecutionStatus.deleted));
+      expect(afterExpiryRes.retired, isTrue);
+      expect(File(leasePath).existsSync(), isFalse);
+
+      // Verify pre-unlink SQLite fencing re-verification aborts W1 with 0 unlink
+      // if W1 pauses longer than its own durable lease duration!
+      mutableNow = nowUtc;
+      final slowFencePath = await clockStore.saveDurableEvidence(
+        localDraftId: 'd-r4601-slow-fence',
+        bytes: _jpegBytes(106),
+        mediaType: 'image/jpeg',
+      );
+      await proc2Db.saveLocalDraft(
+        _buildDraft(
+          id: 'd-r4601-slow-fence',
+          nowUtc: nowUtc,
+          localPhotoPath: slowFencePath,
+        ),
+      );
+      final abSlow = await proc2Db.abandonDraftAtomicallyWithGc(
+        localDraftId: 'd-r4601-slow-fence',
+        verifiedFamilyId: 'fam-a',
+        authenticatedActorId: 'adult-a',
+        expectedDraft: (await proc2Db.getLocalDraft('d-r4601-slow-fence'))!,
+        reason: DraftAbandonmentReason.editableDraftByOriginalActor,
+        commitFenceEpoch: 5,
+        now: nowUtc,
+      );
+      var slowUnlinkCalls = 0;
+      final slowRes = await clockStore.executeCommittedGcTicket(
+        ticketId: abSlow.mintedTicketIds.single,
+        metadataStore: proc2Db,
+        draftStore: proc2Db,
+        onPreUnlinkForTest: (_) async {
+          mutableNow = nowUtc.add(const Duration(minutes: 6));
+        },
+        unlinkFileOverrideForTest: (path) async {
+          slowUnlinkCalls++;
+          File(path).deleteSync();
+        },
+      );
+      expect(
+        slowRes.status,
+        equals(EvidenceGcExecutionStatus.alreadyClaimedByConcurrentWorker),
+      );
+      expect(slowUnlinkCalls, equals(0));
+      expect(File(slowFencePath).existsSync(), isTrue);
+    });
+
+    test('R46-02: physical GC sweep enforces strict authorization & scope gates across revoked membership, offline, Child Mode, family A->B switch, actor A->B switch, and mid-sweep invalidation', () async {
+      final h = await bootParentMode();
+      addTearDown(h.container.dispose);
+
+      // Seed a durable pending GC ticket belonging to Family A / adult-a via Barrier 2.
+      final famAPhoto = await fileStore.saveDurableEvidence(
+        localDraftId: 'd-r4602-fama-1',
+        bytes: _jpegBytes(111),
+        mediaType: 'image/jpeg',
+      );
+      await db.saveLocalDraft(
+        _buildDraft(
+          id: 'd-r4602-fama-1',
+          nowUtc: nowUtc,
+          localPhotoPath: famAPhoto,
+        ),
+      );
+      final ab1 = await db.abandonDraftAtomicallyWithGc(
+        localDraftId: 'd-r4602-fama-1',
+        verifiedFamilyId: 'fam-a',
+        authenticatedActorId: 'adult-a',
+        expectedDraft: (await db.getLocalDraft('d-r4602-fama-1'))!,
+        reason: DraftAbandonmentReason.editableDraftByOriginalActor,
+        commitFenceEpoch: 1,
+        now: nowUtc,
+      );
+      final famATicket1 = ab1.mintedTicketIds.single;
+
+      // 1. Offline / unverified blocks sweep with 0 unlinks & ticket retained.
+      h.setVerifyOutcome(
+        const SessionAuthorizationUnverified(reason: 'offline_test'),
+      );
+      final offlineSweep = await h.controller.runPendingEvidenceGcSweep();
+      expect(
+        offlineSweep.gateStatus,
+        equals(GcSweepGateStatus.blockedOfflineOrUnverified),
+      );
+      expect(offlineSweep.deletedCount, equals(0));
+      expect(File(famAPhoto).existsSync(), isTrue);
+
+      // 2. Revoked membership blocks sweep with 0 unlinks & ticket retained.
+      h.setVerifyOutcome(
+        const ConfirmedAdultMembershipRevoked(reason: 'revoked_test'),
+      );
+      final revokedSweep = await h.controller.runPendingEvidenceGcSweep();
+      expect(
+        revokedSweep.gateStatus,
+        equals(GcSweepGateStatus.blockedMembershipRevoked),
+      );
+      expect(revokedSweep.deletedCount, equals(0));
+      expect(File(famAPhoto).existsSync(), isTrue);
+
+      // Restore verified Parent Mode for adult-a (Family A & Family B).
+      final childA = ChildProfile(
+        id: ChildId('child-a'),
+        familyId: familyA.id,
+        displayName: 'Kid A',
+        createdAt: DateTime.utc(2026, 10, 31),
+      );
+      h.setVerifyOutcome(
+        AuthorizedActiveAdult(
+          verifiedRole: VerifiedAdultRole.owner,
+          verifiedFamily: familyA,
+          verifiedChild: childA,
+          verifiedFamilies: [familyA, familyB],
+          verifiedRolesByFamilyId: {
+            familyA.id.value: VerifiedAdultRole.owner,
+            familyB.id.value: VerifiedAdultRole.owner,
+          },
+        ),
+      );
+      await h.controller.rehydrate();
+
+      // 3. Child Mode blocks sweep with 0 unlinks & ticket retained.
+      await h.controller.submitInitialPinSetup('1234');
+      await h.controller.enterChildMode(childA);
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.verifiedChildMode),
+      );
+      final childModeSweep = await h.controller.runPendingEvidenceGcSweep();
+      expect(
+        childModeSweep.gateStatus,
+        equals(GcSweepGateStatus.blockedNotVerifiedParentMode),
+      );
+      expect(childModeSweep.deletedCount, equals(0));
+      expect(File(famAPhoto).existsSync(), isTrue);
+
+      // Exit Child Mode cleanly via Parent PIN back to verifiedParentMode(Family A).
+      final pinRes = await h.controller.submitParentGateUnlock('1234');
+      expect(pinRes.outcome, equals(PinVerificationOutcome.verified));
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+
+      // 4. Family A -> Family B switch: verified actor in Family B MUST NOT sweep Family A's ticket!
+      await h.controller.switchActiveFamily(familyB);
+      expect(
+        h.container.read(sessionContainmentProvider).verifiedFamily?.id,
+        equals(familyB.id),
+      );
+      final famBSweep = await h.controller.runPendingEvidenceGcSweep();
+      expect(famBSweep.gateStatus, equals(GcSweepGateStatus.executed));
+      expect(famBSweep.authorizedFamilyId, equals('fam-b'));
+      expect(famBSweep.deletedCount, equals(0));
+      expect(famBSweep.skippedScopeMismatchCount, equals(1));
+      expect(File(famAPhoto).existsSync(), isTrue);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+        ).findByTicketId(famATicket1),
+        isNotNull,
+      );
+
+      // 5. Actor A -> Actor B switch (even when Actor B is verified in Family A!):
+      //    Actor B MUST NOT sweep tickets created by Actor A!
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-b',
+          sessionGeneration: 'adult-b:1',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      h.setVerifyOutcome(
+        AuthorizedActiveAdult(
+          verifiedRole: VerifiedAdultRole.owner,
+          verifiedFamily: familyA,
+          verifiedFamilies: [familyA],
+          verifiedRolesByFamilyId: {familyA.id.value: VerifiedAdultRole.owner},
+        ),
+      );
+      await h.controller.rehydrate();
+      expect(
+        h.container.read(sessionContainmentProvider).actorContext?.userId,
+        equals('adult-b'),
+      );
+      final actorBSweep = await h.controller.runPendingEvidenceGcSweep();
+      expect(actorBSweep.gateStatus, equals(GcSweepGateStatus.executed));
+      expect(actorBSweep.authorizedActorUserId, equals('adult-b'));
+      expect(actorBSweep.deletedCount, equals(0));
+      expect(actorBSweep.skippedScopeMismatchCount, equals(1));
+      expect(File(famAPhoto).existsSync(), isTrue);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+        ).findByTicketId(famATicket1),
+        isNotNull,
+      );
+
+      // 6. Mid-sweep scope invalidation:
+      //    (a) Between Ticket 1 and Ticket 2;
+      //    (b) Immediately before destructive File.deleteSync() on Ticket 2!
+      final famAPhoto2 = await fileStore.saveDurableEvidence(
+        localDraftId: 'd-r4602-fama-2',
+        bytes: _jpegBytes(112),
+        mediaType: 'image/jpeg',
+      );
+      await db.saveLocalDraft(
+        _buildDraft(
+          id: 'd-r4602-fama-2',
+          nowUtc: nowUtc,
+          localPhotoPath: famAPhoto2,
+        ),
+      );
+      final ab2 = await db.abandonDraftAtomicallyWithGc(
+        localDraftId: 'd-r4602-fama-2',
+        verifiedFamilyId: 'fam-a',
+        authenticatedActorId: 'adult-a',
+        expectedDraft: (await db.getLocalDraft('d-r4602-fama-2'))!,
+        reason: DraftAbandonmentReason.editableDraftByOriginalActor,
+        commitFenceEpoch: 2,
+        now: nowUtc,
+      );
+      final famATicket2 = ab2.mintedTicketIds.single;
+
+      // Sign back in as Adult A in Family A.
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-a',
+          sessionGeneration: 'adult-a:3',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      h.setVerifyOutcome(
+        AuthorizedActiveAdult(
+          verifiedRole: VerifiedAdultRole.owner,
+          verifiedFamily: familyA,
+          verifiedFamilies: [familyA, familyB],
+          verifiedRolesByFamilyId: {
+            familyA.id.value: VerifiedAdultRole.owner,
+            familyB.id.value: VerifiedAdultRole.owner,
+          },
+        ),
+      );
+      await h.controller.rehydrate();
+
+      // (a) Invalidate scope right before Ticket 2 begins -> Ticket 1 completes,
+      //     Ticket 2 is NOT claimed or unlinked!
+      final midSweepBetween = await h.controller.runPendingEvidenceGcSweep(
+        onBeforeTicketForTest: (t) async {
+          if (t.ticketId == famATicket2) {
+            h.authPort.signOut();
+            h.refreshAuthState();
+            h.controller.applyContainmentInvalidation(
+              targetStatus: ColdStartContainmentStatus.unauthenticated,
+              reason: 'mid_sweep_between_tickets_sign_out',
+            );
+          }
+        },
+      );
+      expect(
+        midSweepBetween.gateStatus,
+        equals(GcSweepGateStatus.abortedMidSweepScopeInvalidated),
+      );
+      expect(midSweepBetween.deletedCount, equals(1));
+      expect(File(famAPhoto).existsSync(), isFalse);
+      expect(File(famAPhoto2).existsSync(), isTrue);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+        ).findByTicketId(famATicket2)?.status,
+        equals(EvidenceGcTicketStatus.tombstonedPendingUnlink),
+      );
+
+      // Re-auth Adult A in Family A for (b): invalidate scope AFTER SQLite claim
+      // and IMMEDIATELY BEFORE File.deleteSync()!
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-a',
+          sessionGeneration: 'adult-a:4',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      await h.controller.rehydrate();
+
+      final midSweepPreUnlink = await h.controller.runPendingEvidenceGcSweep(
+        onPreUnlinkForTest: (_) async {
+          h.authPort.signOut();
+          h.refreshAuthState();
+          h.controller.applyContainmentInvalidation(
+            targetStatus: ColdStartContainmentStatus.unauthenticated,
+            reason: 'mid_sweep_pre_unlink_sign_out',
+          );
+        },
+      );
+      expect(
+        midSweepPreUnlink.gateStatus,
+        equals(GcSweepGateStatus.abortedMidSweepScopeInvalidated),
+      );
+      expect(midSweepPreUnlink.deletedCount, equals(0));
+      expect(midSweepPreUnlink.deferredScopeInvalidatedCount, equals(1));
+      expect(File(famAPhoto2).existsSync(), isTrue);
+      final revertedTicket2 = PendingEvidenceGcV1.parseOrEmpty(
+        await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+      ).findByTicketId(famATicket2)!;
+      expect(
+        revertedTicket2.status,
+        equals(EvidenceGcTicketStatus.tombstonedPendingUnlink),
+      );
+      expect(revertedTicket2.claimFencingEpoch, equals(1));
+      expect(revertedTicket2.claimOwnerWorkerId, isNull);
+
+      // Final genuinely authorized sweep completes Ticket 2 cleanly & retires path!
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-a',
+          sessionGeneration: 'adult-a:5',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      await h.controller.rehydrate();
+
+      final finalSweep = await h.controller.runPendingEvidenceGcSweep();
+      expect(finalSweep.gateStatus, equals(GcSweepGateStatus.executed));
+      expect(finalSweep.deletedCount, equals(1));
+      expect(File(famAPhoto2).existsSync(), isFalse);
+      expect(
+        PendingEvidenceGcV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.pendingEvidenceGcV1),
+        ).tickets,
+        isEmpty,
+      );
+      expect(
+        RetiredEvidencePathsV1.parseOrEmpty(
+          await db.readMetadata(EvidenceGcMetadataKeys.retiredEvidencePathsV1),
+        ).matchesIdentity(EvidencePathNormalizer.normalize(famAPhoto2)),
         isTrue,
       );
     });
