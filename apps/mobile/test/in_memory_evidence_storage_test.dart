@@ -92,6 +92,9 @@ class _StubEvidenceFileStore implements LocalEvidenceFileStore {
   }
 
   @override
+  Future<String?> resolveManagedEvidenceDirectoryPath() async => null;
+
+  @override
   Future<EvidenceGcExecutionResult> executeCommittedGcTicket({
     required String ticketId,
     required LocalMetadataStore metadataStore,

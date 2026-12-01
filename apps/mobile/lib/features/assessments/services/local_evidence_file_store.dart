@@ -243,6 +243,11 @@ abstract interface class LocalEvidenceFileStore
     String filePath,
   );
 
+  /// Returns the canonical absolute path of the managed `draft_evidence/`
+  /// directory for off-isolate export confinement checks, or `null` for
+  /// non-disk/in-memory stores.
+  Future<String?> resolveManagedEvidenceDirectoryPath();
+
   /// Executes physical evidence unlinking ONLY after loading and validating a
   /// durable SQLite `EvidenceGcTicketV1` directly from [metadataStore],
   /// verifying durable cross-connection ownership/fencing (`R46-01`), optional
@@ -1157,6 +1162,12 @@ final class DefaultLocalEvidenceFileStore implements LocalEvidenceFileStore {
               inspection.resolvedFilePath!,
             ),
     );
+  }
+
+  @override
+  Future<String?> resolveManagedEvidenceDirectoryPath() async {
+    final dir = await _getEvidenceDirectory();
+    return p.canonicalize(dir.path);
   }
 
   @override

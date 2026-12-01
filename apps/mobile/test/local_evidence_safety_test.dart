@@ -395,6 +395,14 @@ final class FailingEvidenceFileStore implements LocalEvidenceFileStore {
   }
 
   @override
+  Future<String?> resolveManagedEvidenceDirectoryPath() async {
+    if (delegate != null) {
+      return delegate!.resolveManagedEvidenceDirectoryPath();
+    }
+    return null;
+  }
+
+  @override
   Future<EvidenceGcExecutionResult> executeCommittedGcTicket({
     required String ticketId,
     required LocalMetadataStore metadataStore,

@@ -7,6 +7,8 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../features/assessments/presentation/evidence_picker_service.dart';
 import '../../features/assessments/services/local_evidence_file_store.dart';
+import '../../features/recovery/services/export_cache_manager.dart';
+import '../../features/recovery/services/unsynced_work_export_service.dart';
 import '../../features/shared_device/domain/parent_gate_service.dart';
 import 'app_config.dart';
 import 'cold_start_containment_bootstrap.dart';
@@ -700,3 +702,74 @@ final activeChildModeProvider =
     NotifierProvider<ActiveChildModeNotifier, ChildProfile?>(
       ActiveChildModeNotifier.new,
     );
+
+/// Portable platform share port for Slice 4C-1 exports (`Q3`, `C1-I19`).
+///
+/// WP2 defaults to [NoopExportSharePort]; WP3 attaches the native Android
+/// `FileProvider` / iOS `UIActivityViewController` `MethodChannel` adapter.
+final exportSharePortProvider = Provider<ExportSharePort>((ref) {
+  return const NoopExportSharePort();
+});
+
+/// Single authoritative export cache publication & purge manager (`C1-I08`,
+/// `C1-I09`, `C1-I19`, `R44-03`).
+final exportCacheManagerProvider = Provider<ExportCacheManager>((ref) {
+  final sharePort = ref.watch(exportSharePortProvider);
+  return ExportCacheManager(sharePort: sharePort);
+});
+
+/// Read-only family-scoped manual recovery inspection service (`docs/27 §6.5`).
+final manualRecoveryInspectionServiceProvider =
+    Provider<ManualRecoveryInspectionService>((ref) {
+      final draftStore = ref.watch(localDraftStoreProvider);
+      final commandStore = ref.watch(pendingRewardCommandStoreProvider);
+      final clockFn = ref.watch(appClockProvider);
+      return ManualRecoveryInspectionService(
+        draftStore: draftStore,
+        commandStore: commandStore,
+        clock: _FunctionClock(clockFn),
+      );
+    });
+
+/// Manual recovery coordination facade delegating all destructive actions
+/// strictly through WP1's production [ManualRecoveryArbiterPort]
+/// (`SessionLifecycleController`).
+final manualAbandonmentCoordinatorProvider =
+    Provider<ManualAbandonmentCoordinator>((ref) {
+      final arbiterPort = ref.read(sessionContainmentProvider.notifier);
+      final clockFn = ref.watch(appClockProvider);
+      return ManualAbandonmentCoordinator(
+        arbiterPort: arbiterPort,
+        clock: _FunctionClock(clockFn),
+      );
+    });
+
+/// Off-isolate streaming local export & online server family data export service
+/// (`docs/27 §5.2, §6.5`, `C1-I05`–`C1-I09`, `C1-I19`, `C1-I20`).
+final unsyncedWorkExportServiceProvider = Provider<UnsyncedWorkExportService>((
+  ref,
+) {
+  final arbiterPort = ref.read(sessionContainmentProvider.notifier);
+  return UnsyncedWorkExportService(
+    arbiterPort: arbiterPort,
+    draftStore: ref.watch(localDraftStoreProvider),
+    commandStore: ref.watch(pendingRewardCommandStoreProvider),
+    evidenceFileStore: ref.watch(localEvidenceFileStoreProvider),
+    familyRepository: ref.watch(familyRepositoryProvider),
+    authSessionPort: ref.watch(authSessionPortProvider),
+    authorizationVerifier: ref.watch(containmentAuthorizationVerifierProvider),
+    cacheManager: ref.watch(exportCacheManagerProvider),
+    sharePort: ref.watch(exportSharePortProvider),
+    onRemotePolicyDeniedRehydrate: () =>
+        ref.read(sessionContainmentProvider.notifier).rehydrate(),
+    clock: ref.watch(appClockProvider),
+  );
+});
+
+final class _FunctionClock implements Clock {
+  const _FunctionClock(this._nowFn);
+  final DateTime Function() _nowFn;
+
+  @override
+  DateTime now() => _nowFn();
+}

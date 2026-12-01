@@ -837,6 +837,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
   int _containmentEpoch = 0;
   int _sessionScopeEpoch = 0;
   int _exportCacheEpoch = 0;
+  bool _coldStartExportCachePurged = false;
   int _sessionGenerationOrdinal = 0;
   bool _isFailClosedMasked = false;
   bool _rehydratePending = false;
@@ -1483,7 +1484,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
     _lastVerifiedSessionGeneration = capturedGeneration;
     _preferredFamilyOverride = outcome.verifiedFamily;
     _sessionScopeEpoch++;
-    _exportCacheEpoch++;
+    _invalidateExportScopeAndPurgeCache(reason: 'enter_child_mode');
 
     ref
         .read(activeFamilyProvider.notifier)
@@ -2776,7 +2777,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       _containmentEpoch++;
       _preferredFamilyOverride = targetFamily;
       _sessionScopeEpoch++;
-      _exportCacheEpoch++;
+      _invalidateExportScopeAndPurgeCache(reason: 'switch_active_family');
       ref.read(activeFamilyProvider.notifier).selectFamily(targetFamily);
       state = state.copyWith(
         verifiedFamily: targetFamily,
@@ -3343,6 +3344,21 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       );
     }
 
+    // Cold-start export cache purge barrier (`C1-I19`, `C1-33`, `R44-03`):
+    // deletes ALL stale `cacheDir/exports/{staging,ready}` artifacts while
+    // still in `Hydrating` BEFORE exposing any protected UI.
+    if (!_coldStartExportCachePurged) {
+      try {
+        await ref
+            .read(exportCacheManagerProvider)
+            .purgeExportCacheOnColdStart();
+      } catch (_) {
+        // Fail-safe: never stall cold-start containment resolution on cache I/O.
+      }
+      _coldStartExportCachePurged = true;
+      if (!ref.mounted || _rehydrateNeedsRerun) return;
+    }
+
     final store = ref.read(localMetadataStoreProvider);
     final rawChild = await store.readMetadata(
       ActiveChildModeNotifier.activeSessionKey,
@@ -3741,9 +3757,22 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
     state = resolved;
   }
 
+  void _invalidateExportScopeAndPurgeCache({required String reason}) {
+    _exportCacheEpoch++;
+    final nextEpoch = _exportCacheEpoch;
+    if (!ref.mounted) return;
+    try {
+      ref
+          .read(exportCacheManagerProvider)
+          .onScopeInvalidated(newEpoch: nextEpoch, reason: reason);
+    } catch (_) {
+      // Ignore provider disposal during test teardown.
+    }
+  }
+
   void _clearInMemoryProtectedState() {
     _restoredFromPersistedBootstrap = false;
-    _exportCacheEpoch++;
+    _invalidateExportScopeAndPurgeCache(reason: 'clear_protected_state');
     ref.read(activeFamilyProvider.notifier).selectFamily(null);
     ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
   }
