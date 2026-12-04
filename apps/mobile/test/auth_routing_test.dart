@@ -11,6 +11,8 @@ import 'package:learnward_application/learnward_application.dart';
 import 'package:learnward_test_support/learnward_test_support.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'helpers/test_export_cache_override.dart';
+
 void main() {
   group('Auth Routing and Screen Security', () {
     testWidgets(
@@ -43,6 +45,7 @@ void main() {
                   defaultOutcome: const NoActiveFamilyMembershipObserved(),
                 ),
               ),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(
                 InMemoryLocalMetadataStore(),
               ),
@@ -116,6 +119,7 @@ void main() {
             authSessionPortProvider.overrideWithValue(
               FakeAuthSessionPort(activeUserId: null),
             ),
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(
               InMemoryLocalMetadataStore(),
             ),
@@ -155,6 +159,7 @@ void main() {
               authSessionPortProvider.overrideWithValue(
                 FakeAuthSessionPort(activeUserId: null),
               ),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(
                 InMemoryLocalMetadataStore(),
               ),
@@ -193,6 +198,7 @@ void main() {
               authSessionPortProvider.overrideWithValue(
                 FakeAuthSessionPort(activeUserId: null),
               ),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(
                 InMemoryLocalMetadataStore(),
               ),

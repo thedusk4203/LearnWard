@@ -9,6 +9,7 @@ import 'package:learnward_domain/learnward_domain.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../features/family/presentation/create_family_screen.dart';
+import '../../features/recovery/services/export_cache_manager.dart';
 import '../../features/shared_device/domain/parent_gate_service.dart';
 import '../../features/shared_device/presentation/parent_gate_dialog.dart';
 import '../routing/app_routes.dart';
@@ -837,6 +838,9 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
   int _containmentEpoch = 0;
   int _sessionScopeEpoch = 0;
   int _exportCacheEpoch = 0;
+  bool _coldStartExportCachePurged = false;
+  bool _runtimeExportCachePurgeInFlight = false;
+  String? _lastPublishedProtectedFamilyId;
   int _sessionGenerationOrdinal = 0;
   bool _isFailClosedMasked = false;
   bool _rehydratePending = false;
@@ -1478,13 +1482,74 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       throw StateError('Child Mode entry masked by concurrent session change.');
     }
 
+    final postCommitEpoch = _containmentEpoch;
     _restoredFromPersistedBootstrap = true;
     _lastVerifiedActorUserId = capturedActorId;
     _lastVerifiedSessionGeneration = capturedGeneration;
     _preferredFamilyOverride = outcome.verifiedFamily;
     _sessionScopeEpoch++;
-    _exportCacheEpoch++;
+    _lastPublishedProtectedFamilyId = null;
+    _runtimeExportCachePurgeInFlight = true;
+    final purgeFuture = _invalidateExportScopeAndPurgeCache(
+      reason: 'enter_child_mode',
+    );
+    final postInvalidationExportEpoch = _exportCacheEpoch;
 
+    // Hide protected UI until the runtime export-cache purge barrier succeeds (`R47-03`).
+    ref.read(activeFamilyProvider.notifier).selectFamily(null);
+    ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+    state = ColdStartContainmentState(
+      status: ColdStartContainmentStatus.hydrating,
+      persistedSessionResult: ValidPersistedChildModeSessionV2(
+        session: envelope,
+        rawJson: envelope.toJsonString(),
+      ),
+      containmentFence: committedFence,
+      sessionScopeEpoch: _sessionScopeEpoch,
+      diagnosticReason: 'enter_child_mode_export_cache_purge',
+    );
+
+    ExportCachePurgeResult purgeResult;
+    try {
+      purgeResult = purgeFuture != null
+          ? await purgeFuture
+          : await ref
+                .read(exportCacheManagerProvider)
+                .purgeExportsAndRevokeGrants(reason: 'enter_child_mode');
+    } catch (e) {
+      purgeResult = ExportCachePurgeResult(
+        status: ExportCachePurgeStatus.failedIncomplete,
+        reason: 'enter_child_mode',
+        errorSummary: 'Unexpected Child Mode export purge exception: $e',
+      );
+    } finally {
+      _runtimeExportCachePurgeInFlight = false;
+    }
+
+    if (!ref.mounted ||
+        !_isFenceStillValid(
+          capturedEpoch: postCommitEpoch,
+          capturedGeneration: capturedGeneration,
+          capturedActorId: capturedActorId,
+        ) ||
+        _exportCacheEpoch != postInvalidationExportEpoch) {
+      return;
+    }
+
+    final cacheManager = ref.read(exportCacheManagerProvider);
+    if (!purgeResult.isLocalCacheVerifiedEmpty ||
+        !cacheManager.isCacheBarrierClean) {
+      _enterRuntimeExportCachePurgeFailedState(
+        purgeResult: purgeResult,
+        diagnosticPrefix: 'enter_child_mode_export_cache_purge_failed',
+        containmentFence: committedFence,
+        committedChildSession: envelope,
+        lockForChildContainment: true,
+      );
+      return;
+    }
+
+    _lastPublishedProtectedFamilyId = outcome.verifiedFamily.id.value;
     ref
         .read(activeFamilyProvider.notifier)
         .selectFamily(outcome.verifiedFamily);
@@ -1959,9 +2024,6 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
     _preferredFamilyOverride = selectedFamily;
     _sessionScopeEpoch++;
 
-    ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
-    ref.read(activeFamilyProvider.notifier).selectFamily(selectedFamily);
-
     final postCred = await gateService.inspectCredential();
     if (!_isFenceStillValid(
       capturedEpoch: postCommitEpoch,
@@ -1975,6 +2037,75 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
         message: 'Session invalidated after unlock commit.',
       );
     }
+
+    final cacheManager = ref.read(exportCacheManagerProvider);
+    final familyChangedOnUnlock =
+        _lastPublishedProtectedFamilyId != null &&
+        _lastPublishedProtectedFamilyId != selectedFamily.id.value;
+    if (!_coldStartExportCachePurged ||
+        !cacheManager.isCacheBarrierClean ||
+        familyChangedOnUnlock) {
+      _lastPublishedProtectedFamilyId = null;
+      _runtimeExportCachePurgeInFlight = true;
+      final purgeFuture = _invalidateExportScopeAndPurgeCache(
+        reason: 'parent_gate_unlock_export_cache_barrier',
+      );
+      final postInvalidationExportEpoch = _exportCacheEpoch;
+      ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+      ref.read(activeFamilyProvider.notifier).selectFamily(null);
+      state = ColdStartContainmentState(
+        status: ColdStartContainmentStatus.hydrating,
+        containmentFence: committedFence,
+        sessionScopeEpoch: _sessionScopeEpoch,
+        diagnosticReason: 'parent_gate_unlock_export_cache_purge',
+      );
+
+      ExportCachePurgeResult purgeResult;
+      try {
+        purgeResult = purgeFuture != null
+            ? await purgeFuture
+            : await cacheManager.purgeExportsAndRevokeGrants(
+                reason: 'parent_gate_unlock_export_cache_barrier',
+              );
+      } catch (e) {
+        purgeResult = ExportCachePurgeResult(
+          status: ExportCachePurgeStatus.failedIncomplete,
+          reason: 'parent_gate_unlock_export_cache_barrier',
+          errorSummary: 'Unexpected unlock export purge exception: $e',
+        );
+      } finally {
+        _runtimeExportCachePurgeInFlight = false;
+      }
+
+      if (!ref.mounted ||
+          !_isFenceStillValid(
+            capturedEpoch: postCommitEpoch,
+            capturedGeneration: capturedGeneration,
+            capturedActorId: capturedActorId,
+          ) ||
+          _exportCacheEpoch != postInvalidationExportEpoch) {
+        return PinVerificationResult(
+          outcome: PinVerificationOutcome.staleFence,
+          attemptId: stagedAttempt.attemptId,
+          failedAttempts: 0,
+          message: 'Session invalidated during export cleanup barrier.',
+        );
+      }
+      if (!purgeResult.isLocalCacheVerifiedEmpty ||
+          !cacheManager.isCacheBarrierClean) {
+        _enterRuntimeExportCachePurgeFailedState(
+          purgeResult: purgeResult,
+          diagnosticPrefix: 'parent_gate_unlock_export_cache_purge_failed',
+          containmentFence: committedFence,
+        );
+        return finalResult;
+      }
+      _coldStartExportCachePurged = true;
+    }
+
+    _lastPublishedProtectedFamilyId = selectedFamily.id.value;
+    ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+    ref.read(activeFamilyProvider.notifier).selectFamily(selectedFamily);
 
     state = ColdStartContainmentState(
       status: ColdStartContainmentStatus.verifiedParentMode,
@@ -2687,7 +2818,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       );
     }
 
-    await _arbiter.run(() async {
+    final switchCommit = await _arbiter.run(() async {
       if (!ref.mounted ||
           !_isFenceStillValid(
             capturedEpoch: capturedEpoch,
@@ -2773,17 +2904,88 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
         );
       }
 
+      final preSwitchState = state;
       _containmentEpoch++;
+      final postCommitEpoch = _containmentEpoch;
       _preferredFamilyOverride = targetFamily;
       _sessionScopeEpoch++;
-      _exportCacheEpoch++;
-      ref.read(activeFamilyProvider.notifier).selectFamily(targetFamily);
-      state = state.copyWith(
-        verifiedFamily: targetFamily,
+      _lastPublishedProtectedFamilyId = null;
+
+      // Synchronously invalidate the previous family's export scope epoch and
+      // hide protected UI BEFORE any async export-cache purge boundary (`R47-03`).
+      _runtimeExportCachePurgeInFlight = true;
+      final purgeFuture = _invalidateExportScopeAndPurgeCache(
+        reason: 'switch_active_family',
+      );
+      final postInvalidationExportEpoch = _exportCacheEpoch;
+      ref.read(activeFamilyProvider.notifier).selectFamily(null);
+      ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+      state = ColdStartContainmentState(
+        status: ColdStartContainmentStatus.hydrating,
         containmentFence: nextFence,
         sessionScopeEpoch: _sessionScopeEpoch,
+        diagnosticReason: 'switching_active_family_export_cache_purge',
+      );
+
+      return (
+        preSwitchState: preSwitchState,
+        postCommitEpoch: postCommitEpoch,
+        postInvalidationExportEpoch: postInvalidationExportEpoch,
+        committedFence: nextFence,
+        purgeFuture: purgeFuture,
       );
     });
+
+    // Await verifiable export cache purge OUTSIDE `_arbiter` so SQLite CAS
+    // serialization is preserved without blocking on filesystem/export locks.
+    ExportCachePurgeResult purgeResult;
+    try {
+      purgeResult = switchCommit.purgeFuture != null
+          ? await switchCommit.purgeFuture!
+          : await ref
+                .read(exportCacheManagerProvider)
+                .purgeExportsAndRevokeGrants(reason: 'switch_active_family');
+    } catch (e) {
+      purgeResult = ExportCachePurgeResult(
+        status: ExportCachePurgeStatus.failedIncomplete,
+        reason: 'switch_active_family',
+        errorSummary: 'Unexpected family-switch export purge exception: $e',
+      );
+    } finally {
+      _runtimeExportCachePurgeInFlight = false;
+    }
+
+    if (!ref.mounted ||
+        !_isFenceStillValid(
+          capturedEpoch: switchCommit.postCommitEpoch,
+          capturedGeneration: capturedGeneration,
+          capturedActorId: capturedActorId,
+        ) ||
+        _exportCacheEpoch != switchCommit.postInvalidationExportEpoch) {
+      return;
+    }
+
+    final cacheManager = ref.read(exportCacheManagerProvider);
+    if (!purgeResult.isLocalCacheVerifiedEmpty ||
+        !cacheManager.isCacheBarrierClean) {
+      // Preserve `_preferredFamilyOverride = targetFamily` and committed SQLite
+      // fence while remaining fail-closed until retry succeeds (`R47-03`).
+      _enterRuntimeExportCachePurgeFailedState(
+        purgeResult: purgeResult,
+        diagnosticPrefix: 'switch_active_family_export_cache_purge_failed',
+        containmentFence: switchCommit.committedFence,
+      );
+      return;
+    }
+
+    _lastPublishedProtectedFamilyId = targetFamily.id.value;
+    ref.read(activeFamilyProvider.notifier).selectFamily(targetFamily);
+    state = switchCommit.preSwitchState.copyWith(
+      status: ColdStartContainmentStatus.verifiedParentMode,
+      verifiedFamily: targetFamily,
+      containmentFence: switchCommit.committedFence,
+      sessionScopeEpoch: _sessionScopeEpoch,
+    );
   }
 
   /// Flow A — Normal Adult Sign Out (`D4`, `R38-08`).
@@ -3343,6 +3545,47 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       );
     }
 
+    // Cold-start export cache purge barrier (`C1-I19`, `C1-33`, `R44-03`, `R47-01`):
+    // deletes and post-verifies ALL stale `cacheDir/exports/{staging,ready}`
+    // artifacts while still in `Hydrating` BEFORE exposing any protected UI.
+    // Fails closed if the purge cannot prove local cache emptiness.
+    final cacheManager = ref.read(exportCacheManagerProvider);
+    if (!_coldStartExportCachePurged ||
+        cacheManager.hasUnverifiedPurgeFailure) {
+      ExportCachePurgeResult purgeResult;
+      try {
+        purgeResult = await cacheManager.purgeExportCacheOnColdStart();
+      } catch (e) {
+        purgeResult = ExportCachePurgeResult(
+          status: ExportCachePurgeStatus.failedIncomplete,
+          reason: 'cold_start_hydrating_purge',
+          errorSummary: 'Unexpected cold-start purge exception: $e',
+        );
+      }
+      if (!ref.mounted || _rehydrateNeedsRerun) return;
+      if (!purgeResult.isLocalCacheVerifiedEmpty) {
+        _coldStartExportCachePurged = false;
+        _lastPublishedProtectedFamilyId = null;
+        _exportCacheEpoch++;
+        cacheManager.advanceInvalidatedEpoch(_exportCacheEpoch);
+        _restoredFromPersistedBootstrap = false;
+        ref.read(activeFamilyProvider.notifier).selectFamily(null);
+        ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+        state = ColdStartContainmentState(
+          status: ColdStartContainmentStatus.authorizationUnverified,
+          verificationOutcome: SessionAuthorizationUnverified(
+            reason: purgeResult.errorSummary ?? 'Unable to verify removal of temporary export files on this device.',
+            diagnosticCode: 'export_cache_purge_failed',
+          ),
+          sessionScopeEpoch: _sessionScopeEpoch,
+          diagnosticReason:
+              'cold_start_export_cache_purge_failed:${purgeResult.status.name}',
+        );
+        return;
+      }
+      _coldStartExportCachePurged = true;
+    }
+
     final store = ref.read(localMetadataStoreProvider);
     final rawChild = await store.readMetadata(
       ActiveChildModeNotifier.activeSessionKey,
@@ -3373,7 +3616,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       _preferredFamilyOverride = null;
       _lastVerifiedActorUserId = null;
       _lastVerifiedSessionGeneration = null;
-      _clearInMemoryProtectedState();
+      unawaited(_clearInMemoryProtectedState());
       state = ColdStartContainmentState(
         status: ColdStartContainmentStatus.unauthenticated,
         persistedSessionResult: parsedSession,
@@ -3386,6 +3629,8 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       return;
     }
 
+    Future<ExportCachePurgeResult>? transitionPurgeFuture;
+    var needsRuntimePurgeBarrier = false;
     final actorChanged =
         (_lastVerifiedActorUserId != null &&
             _lastVerifiedActorUserId != actor.userId) ||
@@ -3395,7 +3640,8 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       _pendingCreatedFamily = null;
       _preferredFamilyOverride = null;
       _sessionScopeEpoch++;
-      _clearInMemoryProtectedState();
+      transitionPurgeFuture = _clearInMemoryProtectedState();
+      needsRuntimePurgeBarrier = true;
     }
     if (_pendingCreatedFamily != null &&
         !_pendingCreatedFamily!.matchesActor(
@@ -3433,7 +3679,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       _preferredFamilyOverride = null;
       _lastVerifiedActorUserId = null;
       _lastVerifiedSessionGeneration = null;
-      _clearInMemoryProtectedState();
+      unawaited(_clearInMemoryProtectedState());
       state = ColdStartContainmentState(
         status: ColdStartContainmentStatus.unauthenticated,
         persistedSessionResult: parsedSession,
@@ -3519,7 +3765,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
               ColdStartContainmentStatus.pairedChildUnverified) {
         _containmentEpoch++;
         _sessionScopeEpoch++;
-        _clearInMemoryProtectedState();
+        unawaited(_clearInMemoryProtectedState());
         state = preliminaryDowngrade.copyWith(
           sessionScopeEpoch: _sessionScopeEpoch,
         );
@@ -3712,6 +3958,59 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       needsPinReconfigurationAfterRecovery: needsPinReconfig,
     );
 
+    // Runtime export-cache transition barrier (`R47-03`): before publishing ANY
+    // protected UI after actor switch, family change, or in-flight/failed purge,
+    // await verifiable local export cache cleanup and fail closed if incomplete.
+    if (resolved.allowsProtectedUi) {
+      final resolvedFamilyId = resolved.verifiedFamily?.id.value;
+      final familyChanged =
+          _lastPublishedProtectedFamilyId != null &&
+          resolvedFamilyId != null &&
+          _lastPublishedProtectedFamilyId != resolvedFamilyId;
+      if (needsRuntimePurgeBarrier ||
+          familyChanged ||
+          !_coldStartExportCachePurged ||
+          !cacheManager.isCacheBarrierClean) {
+        _lastPublishedProtectedFamilyId = null;
+        ref.read(activeFamilyProvider.notifier).selectFamily(null);
+        ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+        _runtimeExportCachePurgeInFlight = true;
+        transitionPurgeFuture ??= _invalidateExportScopeAndPurgeCache(
+          reason: 'rehydrate_runtime_export_cache_barrier',
+        );
+        ExportCachePurgeResult barrierResult;
+        try {
+          barrierResult = transitionPurgeFuture != null
+              ? await transitionPurgeFuture
+              : await cacheManager.purgeExportsAndRevokeGrants(
+                  reason: 'rehydrate_runtime_export_cache_barrier',
+                );
+        } catch (e) {
+          barrierResult = ExportCachePurgeResult(
+            status: ExportCachePurgeStatus.failedIncomplete,
+            reason: 'rehydrate_runtime_export_cache_barrier',
+            errorSummary: 'Unexpected runtime rehydrate purge exception: $e',
+          );
+        } finally {
+          _runtimeExportCachePurgeInFlight = false;
+        }
+        if (!ref.mounted || _rehydrateNeedsRerun) return;
+        if (!barrierResult.isLocalCacheVerifiedEmpty ||
+            !cacheManager.isCacheBarrierClean) {
+          _enterRuntimeExportCachePurgeFailedState(
+            purgeResult: barrierResult,
+            diagnosticPrefix: 'rehydrate_runtime_export_cache_purge_failed',
+            containmentFence: effectiveFence,
+          );
+          return;
+        }
+        if (authPort.currentSessionGeneration != actor.sessionGeneration) {
+          return;
+        }
+        _coldStartExportCachePurged = true;
+      }
+    }
+
     _lastVerifiedActorUserId = actor.userId;
     _lastVerifiedSessionGeneration = actor.sessionGeneration;
 
@@ -3732,6 +4031,9 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       _pendingCreatedFamily = null;
     }
 
+    _lastPublishedProtectedFamilyId = resolved.allowsProtectedUi
+        ? resolved.verifiedFamily?.id.value
+        : null;
     _applyInMemoryState(
       resolved,
       effectiveOutcome,
@@ -3741,11 +4043,93 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
     state = resolved;
   }
 
-  void _clearInMemoryProtectedState() {
-    _restoredFromPersistedBootstrap = false;
+  Future<ExportCachePurgeResult>? _invalidateExportScopeAndPurgeCache({
+    required String reason,
+  }) {
     _exportCacheEpoch++;
+    final nextEpoch = _exportCacheEpoch;
+    if (!ref.mounted) return null;
+    try {
+      // Advances `_latestInvalidatedEpoch` and `_pendingPurgeCount` synchronously
+      // BEFORE any async filesystem cleanup, preserving anti-recreation fencing
+      // even if disk deletion subsequently fails (`R47-01` #6, `R47-03`).
+      return ref
+          .read(exportCacheManagerProvider)
+          .onScopeInvalidated(newEpoch: nextEpoch, reason: reason);
+    } catch (_) {
+      // Ignore provider disposal during test teardown.
+      return null;
+    }
+  }
+
+  Future<ExportCachePurgeResult>? _clearInMemoryProtectedState() {
+    _restoredFromPersistedBootstrap = false;
+    _lastPublishedProtectedFamilyId = null;
+    final purgeFuture = _invalidateExportScopeAndPurgeCache(
+      reason: 'clear_protected_state',
+    );
     ref.read(activeFamilyProvider.notifier).selectFamily(null);
     ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+    return purgeFuture;
+  }
+
+  void _enterRuntimeExportCachePurgeFailedState({
+    required ExportCachePurgeResult purgeResult,
+    required String diagnosticPrefix,
+    ContainmentFenceV1? containmentFence,
+    PersistedChildModeSession? committedChildSession,
+    bool lockForChildContainment = false,
+  }) {
+    _restoredFromPersistedBootstrap = false;
+    _lastPublishedProtectedFamilyId = null;
+    _exportCacheEpoch++;
+    if (ref.mounted) {
+      try {
+        ref
+            .read(exportCacheManagerProvider)
+            .advanceInvalidatedEpoch(_exportCacheEpoch);
+      } catch (_) {}
+      ref.read(activeFamilyProvider.notifier).selectFamily(null);
+      ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+    }
+    final unverifiedOutcome = SessionAuthorizationUnverified(
+      reason:
+          purgeResult.errorSummary ??
+          'Unable to verify removal of temporary export files on this device.',
+      diagnosticCode: 'export_cache_purge_failed',
+    );
+    if (lockForChildContainment && committedChildSession != null) {
+      state = ColdStartContainmentState(
+        status: ColdStartContainmentStatus.containmentLocked,
+        verificationOutcome: unverifiedOutcome,
+        persistedSessionResult: ValidPersistedChildModeSessionV2(
+          session: committedChildSession,
+          rawJson: committedChildSession.toJsonString(),
+        ),
+        containmentFence: containmentFence,
+        sessionScopeEpoch: _sessionScopeEpoch,
+        diagnosticReason: '$diagnosticPrefix:${purgeResult.status.name}',
+      );
+      return;
+    }
+    state = ColdStartContainmentState(
+      status: ColdStartContainmentStatus.authorizationUnverified,
+      verificationOutcome: unverifiedOutcome,
+      containmentFence: containmentFence,
+      sessionScopeEpoch: _sessionScopeEpoch,
+      diagnosticReason: '$diagnosticPrefix:${purgeResult.status.name}',
+    );
+  }
+
+  bool _isExportCacheBarrierHealthy() {
+    if (!_coldStartExportCachePurged || _runtimeExportCachePurgeInFlight) {
+      return false;
+    }
+    try {
+      return ref.read(exportCacheManagerProvider).isCacheBarrierClean;
+    } catch (_) {
+      return false;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -3784,6 +4168,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
   ExportScopeToken? captureVerifiedExportScope() {
     if (!ref.mounted ||
         _isFailClosedMasked ||
+        !_isExportCacheBarrierHealthy() ||
         state.status != ColdStartContainmentStatus.verifiedParentMode) {
       return null;
     }
@@ -3809,6 +4194,9 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
 
   @override
   bool isExportScopeStillValid(ExportScopeToken token) {
+    if (!_isExportCacheBarrierHealthy()) {
+      return false;
+    }
     if (!_isManualAbandonmentFenceValid(
       capturedEpoch: token.containmentEpoch,
       capturedScopeEpoch: token.sessionScopeEpoch,
@@ -4678,6 +5066,18 @@ class _ColdStartRestrictedShellState extends State<ColdStartRestrictedShell> {
                     icon: Icons.mark_email_unread_outlined,
                     title: 'Pending Family Invitation',
                     message: 'Your family invitation is not active yet. Retry verification once it has been activated, or sign out to switch accounts.',
+                  )
+                : (widget.containmentState.verificationOutcome
+                          is SessionAuthorizationUnverified &&
+                      (widget.containmentState.verificationOutcome!
+                                  as SessionAuthorizationUnverified)
+                              .diagnosticCode ==
+                          'export_cache_purge_failed')
+                ? (
+                    key: const Key('cold_start_authorization_unverified_shell'),
+                    icon: Icons.security_outlined,
+                    title: 'Export Cleanup Required',
+                    message: 'Unable to verify cleanup of temporary export files on this device. Retry cleanup before accessing family data, or sign out.',
                   )
                 : (
                     key: const Key('cold_start_authorization_unverified_shell'),

@@ -31,6 +31,8 @@ import 'package:learnward_test_support/learnward_test_support.dart';
 import 'package:path/path.dart' as p;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'helpers/test_export_cache_override.dart';
+
 void _ensureSqliteInitialized() {
   if (Platform.isWindows) {
     try {
@@ -257,6 +259,7 @@ void main() {
             ),
             appClockProvider.overrideWithValue(() => nowUtc),
             authSessionPortProvider.overrideWithValue(fakeAuth),
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(db),
             localDraftStoreProvider.overrideWithValue(db),
             pendingRewardCommandStoreProvider.overrideWithValue(db),
@@ -421,6 +424,7 @@ void main() {
                 ref.onDispose(adapter.dispose);
                 return adapter;
               }),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               growthRepositoryProvider.overrideWithValue(
                 mobile_mem.InMemoryGrowthRepository(),
@@ -555,6 +559,7 @@ void main() {
           restrictedShellSignOutProvider.overrideWithValue(
             () async => fakeAuth.signOut(),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           localDraftStoreProvider.overrideWithValue(db),
           pendingRewardCommandStoreProvider.overrideWithValue(db),
@@ -674,6 +679,7 @@ void main() {
             overrides: [
               appClockProvider.overrideWithValue(() => nowUtc),
               authSessionPortProvider.overrideWithValue(fakeAuth),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               familyRepositoryProvider.overrideWithValue(familyRepo),
               childProfileRepositoryProvider.overrideWithValue(childRepo),
@@ -826,6 +832,7 @@ void main() {
             overrides: [
               appClockProvider.overrideWithValue(() => nowUtc),
               authSessionPortProvider.overrideWithValue(fakeAuth),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               familyRepositoryProvider.overrideWithValue(
                 FakeFamilyRepository(
@@ -1008,6 +1015,7 @@ void main() {
           restrictedShellSignOutProvider.overrideWithValue(
             () async => fakeAuth.signOut(),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db1),
           localDraftStoreProvider.overrideWithValue(db1),
           pendingRewardCommandStoreProvider.overrideWithValue(db1),
@@ -1065,6 +1073,7 @@ void main() {
           restrictedShellSignOutProvider.overrideWithValue(
             () async => fakeAuth.signOut(),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db2),
           localDraftStoreProvider.overrideWithValue(db2),
           pendingRewardCommandStoreProvider.overrideWithValue(db2),
@@ -1135,6 +1144,7 @@ void main() {
             overrides: [
               appClockProvider.overrideWithValue(() => nowUtc),
               authSessionPortProvider.overrideWithValue(fakeAuth),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               assessmentRepositoryProvider.overrideWithValue(
                 FakeAssessmentRepository(),
@@ -1248,6 +1258,7 @@ void main() {
             overrides: [
               appClockProvider.overrideWithValue(() => nowUtc),
               authSessionPortProvider.overrideWithValue(fakeAuth),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               familyRepositoryProvider.overrideWithValue(
                 FakeFamilyRepository(
@@ -1414,6 +1425,7 @@ void main() {
           restrictedShellSignOutProvider.overrideWithValue(
             () async => fakeAuth.signOut(),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           localDraftStoreProvider.overrideWithValue(db),
           pendingRewardCommandStoreProvider.overrideWithValue(db),
@@ -1510,6 +1522,7 @@ void main() {
         overrides: [
           appClockProvider.overrideWithValue(() => nowUtc),
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
           parentGateServiceProvider.overrideWithValue(gateService),
@@ -1615,6 +1628,7 @@ void main() {
         overrides: [
           appClockProvider.overrideWithValue(() => nowUtc),
           authSessionPortProvider.overrideWithValue(fakeAuth33),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store33),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
           parentGateServiceProvider.overrideWithValue(gate33),
@@ -1762,6 +1776,7 @@ void main() {
                 overrides: [
                   appClockProvider.overrideWithValue(() => nowUtc),
                   authSessionPortProvider.overrideWithValue(fakeAuth),
+                  createTestExportCacheManagerOverride(),
                   localMetadataStoreProvider.overrideWithValue(db1),
                   localDraftStoreProvider.overrideWithValue(db1),
                   pendingRewardCommandStoreProvider.overrideWithValue(db1),
@@ -2103,6 +2118,7 @@ void main() {
           restrictedShellSignOutProvider.overrideWithValue(
             () async => fakeAuth.signOut(),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db1),
           localDraftStoreProvider.overrideWithValue(db1),
           pendingRewardCommandStoreProvider.overrideWithValue(db1),
@@ -2151,6 +2167,7 @@ void main() {
           restrictedShellSignOutProvider.overrideWithValue(
             () async => fakeAuth.signOut(),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db2),
           localDraftStoreProvider.overrideWithValue(db2),
           pendingRewardCommandStoreProvider.overrideWithValue(db2),
@@ -2410,6 +2427,7 @@ void main() {
           restrictedShellSignOutProvider.overrideWithValue(
             () async => fakeAuth.signOut(),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(dbG),
           localDraftStoreProvider.overrideWithValue(dbG),
           pendingRewardCommandStoreProvider.overrideWithValue(dbG),
@@ -2543,6 +2561,7 @@ void main() {
             restrictedShellSignOutProvider.overrideWithValue(
               () async => fakeAuth.signOut(),
             ),
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(db),
             containmentAuthorizationVerifierProvider.overrideWithValue(
               verifier,
@@ -2674,6 +2693,7 @@ void main() {
             restrictedShellSignOutProvider.overrideWithValue(
               () async => fakeAuth.signOut(),
             ),
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(store),
             containmentAuthorizationVerifierProvider.overrideWithValue(
               verifier,
@@ -2822,6 +2842,7 @@ void main() {
             restrictedShellSignOutProvider.overrideWithValue(
               () async => fakeAuth.signOut(),
             ),
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(db),
             containmentAuthorizationVerifierProvider.overrideWithValue(
               verifier,
@@ -2939,6 +2960,7 @@ void main() {
                 restrictedShellSignOutProvider.overrideWithValue(
                   () async => fakeAuth.signOut(),
                 ),
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(store),
                 familyRepositoryProvider.overrideWithValue(
                   FakeFamilyRepository(
@@ -3190,6 +3212,7 @@ void main() {
                   restrictedShellSignOutProvider.overrideWithValue(
                     () async => fakeAuth.signOut(),
                   ),
+                  createTestExportCacheManagerOverride(),
                   localMetadataStoreProvider.overrideWithValue(db1),
                   localDraftStoreProvider.overrideWithValue(db1),
                   pendingRewardCommandStoreProvider.overrideWithValue(db1),
