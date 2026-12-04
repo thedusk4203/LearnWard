@@ -334,7 +334,28 @@ void main() {
         },
       );
       final verifier = FakeContainmentAuthorizationVerifier(
-        onVerify: (_) async => nextOutcome,
+        onVerify: (call) async {
+          if (nextOutcome case final AuthorizedActiveAdult adult) {
+            final pref = call.preferredFamilyId;
+            if (pref != null) {
+              final matched = adult.verifiedFamilies
+                  .where((f) => f.id == pref)
+                  .firstOrNull;
+              if (matched != null && matched.id != adult.verifiedFamily.id) {
+                return AuthorizedActiveAdult(
+                  verifiedRole:
+                      adult.verifiedRolesByFamilyId[matched.id.value] ??
+                      adult.verifiedRole,
+                  verifiedFamily: matched,
+                  verifiedChild: matched.id == familyA.id ? childA : null,
+                  verifiedFamilies: adult.verifiedFamilies,
+                  verifiedRolesByFamilyId: adult.verifiedRolesByFamilyId,
+                );
+              }
+            }
+          }
+          return nextOutcome;
+        },
       );
 
       var idSeq = 0;
@@ -886,15 +907,33 @@ void main() {
       h.refreshAuthState();
       await h.controller.rehydrate();
 
-      // (b) Family switch (A -> B) inside _ExportCacheMutex right BEFORE renameSync ->
-      //     synchronous exportCacheEpoch check prevents stale ready/ recreation!
+      // (b) Family switch (A -> B) concurrently triggered while publish holds
+      //     _ExportCacheMutex right BEFORE renameSync -> synchronous
+      //     exportCacheEpoch & runtime barrier check prevents stale ready/
+      //     recreation and holds Family B UI until purge completes (`C1-32`, `R47-03`)!
+      late Future<void> concurrentSwitchFuture;
+      final epochBeforeRaceB = h.cacheManager.latestInvalidatedEpoch;
       final raceB = await h.exportService.exportUnsyncedWork(
         onInsidePublishMutexBeforeRenameForTest: () async {
-          await h.controller.switchActiveFamily(familyB);
+          concurrentSwitchFuture = h.controller.switchActiveFamily(familyB);
+          while (h.cacheManager.latestInvalidatedEpoch == epochBeforeRaceB) {
+            await Future<void>.delayed(Duration.zero);
+          }
+          expect(
+            h.container.read(sessionContainmentProvider).status,
+            equals(ColdStartContainmentStatus.hydrating),
+          );
+          expect(h.container.read(activeFamilyProvider), isNull);
         },
       );
       expect(raceB.status, equals(ExportOutcomeStatus.abortedScopeChanged));
+      await concurrentSwitchFuture;
       await h.cacheManager.waitForPendingPurges();
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+      expect(h.container.read(activeFamilyProvider), equals(familyB));
       expect(await h.cacheManager.listReadyExportFiles(), isEmpty);
       expect(await h.cacheManager.listStagingExportFiles(), isEmpty);
       expect(h.sharePort.shareCallCount, equals(0));
@@ -990,7 +1029,12 @@ void main() {
       File(stagedTmp).writeAsStringSync('stale-archive-bytes');
 
       // Engage synchronous invalidation (epoch 1 -> 2), which acquires `_mutex` and pauses!
-      mutexCache.onScopeInvalidated(newEpoch: 2, reason: 'concurrent_sign_out');
+      unawaited(
+        mutexCache.onScopeInvalidated(
+          newEpoch: 2,
+          reason: 'concurrent_sign_out',
+        ),
+      );
       await purgeEntered.future;
 
       // Stale worker queues publication behind the in-flight purge!
@@ -1714,6 +1758,435 @@ void main() {
       expect(strictCommandStore.writeMethodCallCount, equals(0));
       expect((await db.listPendingCommands()).length, equals(6));
       expect(h.familyRepo.exportRpcCallCount, equals(0));
+    });
+
+    test('R47-03 Test A & B: Family A -> Family B switch with deletion failure stays fail-closed until retry clears cache and publishes Family B', () async {
+      var failDelete = false;
+      final cacheManager = ExportCacheManager(
+        baseCacheDirectory: cacheDir,
+        deleteEntityForTest: (entity) {
+          if (failDelete) {
+            throw const FileSystemException('Simulated busy lock (R47-03)');
+          }
+          entity.deleteSync(recursive: true);
+        },
+      );
+      final h = await bootHarness(overrideCacheManager: cacheManager);
+      addTearDown(h.container.dispose);
+
+      // Seed a Family A draft & a Family B draft in real SQLite.
+      await db.saveLocalDraft(
+        _buildDraft(id: 'd-r4703-a', familyId: 'fam-a', nowUtc: nowUtc),
+      );
+      await db.saveLocalDraft(
+        _buildDraft(id: 'd-r4703-b', familyId: 'fam-b', nowUtc: nowUtc),
+      );
+
+      // Export Family A to create an actual stale Family A ZIP inside exports/ready/.
+      final familyAToken = h.controller.captureVerifiedExportScope()!;
+      expect(familyAToken.verifiedFamilyId, equals('fam-a'));
+      final famAExport = await h.exportService.exportUnsyncedWork();
+      expect(famAExport.status, equals(ExportOutcomeStatus.ready));
+      final staleFamAZip = File(famAExport.filePath!);
+      expect(staleFamAZip.existsSync(), isTrue);
+
+      final fenceBeforeSwitch = ContainmentFenceV1.tryParse(
+        await db.readMetadata(ParentGateService.containmentFenceV1Key),
+      );
+
+      // Test A: Force deletion failure & invoke switchActiveFamily(familyB).
+      failDelete = true;
+      await h.controller.switchActiveFamily(familyB);
+
+      // 1. Old Family A token is invalid immediately!
+      expect(h.controller.isExportScopeStillValid(familyAToken), isFalse);
+
+      // 2. Family B protected UI MUST NOT be published while purge failed!
+      final failedState = h.container.read(sessionContainmentProvider);
+      expect(
+        failedState.status,
+        equals(ColdStartContainmentStatus.authorizationUnverified),
+      );
+      expect(failedState.allowsProtectedUi, isFalse);
+      expect(failedState.verifiedFamily, isNull);
+      expect(h.container.read(activeFamilyProvider), isNull);
+
+      // 3. No valid Family B ExportScopeToken can be captured!
+      expect(h.controller.captureVerifiedExportScope(), isNull);
+
+      // 4. exportUnsyncedWork() cannot publish or share data!
+      final blockedExport = await h.exportService.exportUnsyncedWork(
+        invokeShareSheet: true,
+      );
+      expect(
+        blockedExport.status,
+        equals(ExportOutcomeStatus.blockedNotVerifiedParentMode),
+      );
+      expect(h.sharePort.shareCallCount, equals(0));
+
+      // 5. waitForPendingPurges() returns failedIncomplete & stale ZIP remains!
+      final pendingPurge = await cacheManager.waitForPendingPurges();
+      expect(pendingPurge, isNotNull);
+      expect(
+        pendingPurge!.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+      expect(pendingPurge.isLocalCacheVerifiedEmpty, isFalse);
+      expect(staleFamAZip.existsSync(), isTrue);
+
+      // 6. SQLite containment fence commit was preserved (commit-wins, not reversed).
+      final fenceAfterSwitch = ContainmentFenceV1.tryParse(
+        await db.readMetadata(ParentGateService.containmentFenceV1Key),
+      );
+      expect(
+        fenceAfterSwitch!.fenceEpoch,
+        greaterThan(fenceBeforeSwitch?.fenceEpoch ?? 0),
+      );
+
+      // Test B: Remove filesystem fault and retry via rehydrate().
+      failDelete = false;
+      await h.controller.rehydrate();
+
+      // 1. Both staging/ and ready/ are verified empty!
+      expect(staleFamAZip.existsSync(), isFalse);
+      expect(await cacheManager.listReadyExportFiles(), isEmpty);
+      expect(await cacheManager.listStagingExportFiles(), isEmpty);
+      expect(
+        cacheManager.lastPurgeResult!.status,
+        equals(ExportCachePurgeStatus.verifiedClean),
+      );
+      expect(cacheManager.isCacheBarrierClean, isTrue);
+
+      // 2. Family B becomes visible ONLY after the successful barrier!
+      final recoveredState = h.container.read(sessionContainmentProvider);
+      expect(
+        recoveredState.status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+      expect(recoveredState.allowsProtectedUi, isTrue);
+      expect(recoveredState.verifiedFamily, equals(familyB));
+      expect(h.container.read(activeFamilyProvider), equals(familyB));
+
+      // 3. New legitimate Family B export succeeds!
+      final famBExport = await h.exportService.exportUnsyncedWork();
+      expect(famBExport.status, equals(ExportOutcomeStatus.ready));
+      expect(famBExport.draftCount, equals(1));
+
+      // 4. Former Family A token remains permanently invalid & cannot publish!
+      expect(h.controller.isExportScopeStillValid(familyAToken), isFalse);
+      final staleTmp = await cacheManager.allocateStagingFilePath(
+        opaqueExportId: 'stale_fam_a_after_retry',
+      );
+      File(staleTmp).writeAsStringSync('stale-fam-a');
+      final stalePublish = await cacheManager.publishStagedFileAtomically(
+        stagingTmpPath: staleTmp,
+        readyFileName: 'stale_fam_a_leak.zip',
+        scopeToken: familyAToken,
+        isScopeStillValid: () =>
+            h.controller.isExportScopeStillValid(familyAToken),
+      );
+      expect(
+        stalePublish.status,
+        equals(ExportCachePublishStatus.abortedScopeChanged),
+      );
+      expect(
+        File(p.join(cacheDir.path, 'exports', 'ready', 'stale_fam_a_leak.zip'))
+            .existsSync(),
+        isFalse,
+      );
+    });
+
+    test('R47-03 Test C: asynchronous transition race paused under _ExportCacheMutex holds target family UI until verified cleanup completes', () async {
+      var pauseNextPurge = false;
+      var failDelete = false;
+      final purgePaused = Completer<void>();
+      final releasePurge = Completer<void>();
+
+      final cacheManager = ExportCacheManager(
+        baseCacheDirectory: cacheDir,
+        onBeforePurgeDeleteForTest: () async {
+          if (pauseNextPurge) {
+            pauseNextPurge = false;
+            if (!purgePaused.isCompleted) {
+              purgePaused.complete();
+            }
+            await releasePurge.future;
+          }
+        },
+        deleteEntityForTest: (entity) {
+          if (failDelete) {
+            throw const FileSystemException('Simulated failure after pause');
+          }
+          entity.deleteSync(recursive: true);
+        },
+      );
+
+      final h = await bootHarness(overrideCacheManager: cacheManager);
+      addTearDown(h.container.dispose);
+
+      // Seed real stale Family A artifact in exports/ready/.
+      await db.saveLocalDraft(
+        _buildDraft(id: 'd-r4703-c', familyId: 'fam-a', nowUtc: nowUtc),
+      );
+      final famAToken = h.controller.captureVerifiedExportScope()!;
+      final famAExport = await h.exportService.exportUnsyncedWork();
+      expect(famAExport.status, equals(ExportOutcomeStatus.ready));
+      final staleFile = File(famAExport.filePath!);
+      expect(staleFile.existsSync(), isTrue);
+
+      // Pause purge under _ExportCacheMutex and trigger switchActiveFamily(familyB).
+      pauseNextPurge = true;
+      final switchFuture = h.controller.switchActiveFamily(familyB);
+      await purgePaused.future;
+
+      // While cleanup is paused mid-flight:
+      // - Target Family B protected UI MUST NOT appear!
+      // - No valid scope can be captured; old token is invalid; export blocked!
+      final midState = h.container.read(sessionContainmentProvider);
+      expect(midState.status, equals(ColdStartContainmentStatus.hydrating));
+      expect(midState.allowsProtectedUi, isFalse);
+      expect(midState.verifiedFamily, isNull);
+      expect(h.container.read(activeFamilyProvider), isNull);
+      expect(cacheManager.hasInFlightPurge, isTrue);
+      expect(cacheManager.isCacheBarrierClean, isFalse);
+      expect(h.controller.captureVerifiedExportScope(), isNull);
+      expect(h.controller.isExportScopeStillValid(famAToken), isFalse);
+      final midExport = await h.exportService.exportUnsyncedWork();
+      expect(
+        midExport.status,
+        equals(ExportOutcomeStatus.blockedNotVerifiedParentMode),
+      );
+
+      // Fail the paused purge and release it -> UI MUST remain restricted!
+      failDelete = true;
+      releasePurge.complete();
+      await switchFuture;
+
+      final postFailState = h.container.read(sessionContainmentProvider);
+      expect(
+        postFailState.status,
+        equals(ColdStartContainmentStatus.authorizationUnverified),
+      );
+      expect(postFailState.allowsProtectedUi, isFalse);
+      expect(postFailState.verifiedFamily, isNull);
+      expect(h.container.read(activeFamilyProvider), isNull);
+      expect(h.controller.captureVerifiedExportScope(), isNull);
+      expect(staleFile.existsSync(), isTrue);
+
+      // Resume with successful cleanup via retry -> clean ready/, Family B visible,
+      // and stale pre-switch worker CANNOT recreate any file in ready/!
+      failDelete = false;
+      await h.controller.rehydrate();
+      expect(staleFile.existsSync(), isFalse);
+      expect(await cacheManager.listReadyExportFiles(), isEmpty);
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+      expect(h.container.read(activeFamilyProvider), equals(familyB));
+
+      final staleWorkerTmp = await cacheManager.allocateStagingFilePath(
+        opaqueExportId: 'stale_pre_switch_c',
+      );
+      File(staleWorkerTmp).writeAsStringSync('stale-worker');
+      final staleRes = await cacheManager.publishStagedFileAtomically(
+        stagingTmpPath: staleWorkerTmp,
+        readyFileName: 'stale_c_recreate.zip',
+        scopeToken: famAToken,
+        isScopeStillValid: () => true,
+      );
+      expect(
+        staleRes.status,
+        equals(ExportCachePublishStatus.abortedScopeChanged),
+      );
+      expect(await cacheManager.listReadyExportFiles(), isEmpty);
+    });
+
+    test('R47-03 Test D: runtime cleanup failures after successful cold-start purge keep Actor A->B rehydration, sign-out during export, and Child Mode entry fail-closed', () async {
+      var failDelete = false;
+      final cacheManager = ExportCacheManager(
+        baseCacheDirectory: cacheDir,
+        deleteEntityForTest: (entity) {
+          if (failDelete) {
+            throw const FileSystemException('Runtime delete failure (Test D)');
+          }
+          entity.deleteSync(recursive: true);
+        },
+      );
+      final h = await bootHarness(overrideCacheManager: cacheManager);
+      addTearDown(h.container.dispose);
+
+      // Cold-start purge already succeeded!
+      expect(cacheManager.isCacheBarrierClean, isTrue);
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+
+      // --- D1: Actor A -> Actor B rehydration with runtime deletion failure ---
+      final actorAStale =
+          File(p.join(cacheDir.path, 'exports', 'ready', 'actor_a_stale.zip'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('actor-a-export');
+      final actorAToken = h.controller.captureVerifiedExportScope()!;
+      failDelete = true;
+
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-b',
+          sessionGeneration: 'adult-b:1',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      await h.controller.rehydrate();
+
+      expect(h.controller.isExportScopeStillValid(actorAToken), isFalse);
+      final actorBFailState = h.container.read(sessionContainmentProvider);
+      expect(
+        actorBFailState.status,
+        equals(ColdStartContainmentStatus.authorizationUnverified),
+      );
+      expect(actorBFailState.allowsProtectedUi, isFalse);
+      expect(actorBFailState.verifiedFamily, isNull);
+      expect(h.container.read(activeFamilyProvider), isNull);
+      expect(h.controller.captureVerifiedExportScope(), isNull);
+      expect(actorAStale.existsSync(), isTrue);
+      expect(
+        cacheManager.lastPurgeResult!.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+
+      // Clear fault & retry rehydrate -> Actor B cleanly enters ParentMode!
+      failDelete = false;
+      await h.controller.rehydrate();
+      expect(actorAStale.existsSync(), isFalse);
+      expect(await cacheManager.listReadyExportFiles(), isEmpty);
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+      expect(
+        h.container.read(sessionContainmentProvider).actorContext!.userId,
+        equals('adult-b'),
+      );
+
+      // --- D2: Sign-out while an export is running (with deletion failure) ---
+      await db.saveLocalDraft(
+        _buildDraft(
+          id: 'd-r4703-d2',
+          familyId: 'fam-a',
+          actorUserId: 'adult-b',
+          nowUtc: nowUtc,
+        ),
+      );
+      final preSignOutStale =
+          File(p.join(cacheDir.path, 'exports', 'ready', 'pre_signout.zip'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('pre-signout');
+      final signOutRace = await h.exportService.exportUnsyncedWork(
+        onBeforePublishForTest: () async {
+          failDelete = true;
+          h.authPort.signOut();
+          h.refreshAuthState();
+          h.controller.applyContainmentInvalidation(
+            targetStatus: ColdStartContainmentStatus.unauthenticated,
+            reason: 'r4703_d2_signout_during_export',
+          );
+        },
+      );
+      expect(
+        signOutRace.status,
+        equals(ExportOutcomeStatus.abortedScopeChanged),
+      );
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.unauthenticated),
+      );
+      expect(
+        h.container.read(sessionContainmentProvider).allowsProtectedUi,
+        isFalse,
+      );
+      expect(h.container.read(activeFamilyProvider), isNull);
+      expect(h.controller.captureVerifiedExportScope(), isNull);
+      final signOutPurge = await cacheManager.waitForPendingPurges();
+      expect(
+        signOutPurge!.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+      // Only the pre-existing locked file remains; no new export was published!
+      expect((await cacheManager.listReadyExportFiles()).length, equals(1));
+      expect(
+        (await cacheManager.listReadyExportFiles()).single.path,
+        equals(preSignOutStale.path),
+      );
+
+      // Clear fault, sign back in as adult-a, verify clean recovery!
+      failDelete = false;
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-a',
+          sessionGeneration: 'adult-a:9',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      await h.controller.rehydrate();
+      expect(preSignOutStale.existsSync(), isFalse);
+      expect(await cacheManager.listReadyExportFiles(), isEmpty);
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+
+      // --- D3: Entering Child Mode with runtime deletion failure ---
+      await h.controller.submitInitialPinSetup('1234');
+      final parentStaleBeforeChild =
+          File(p.join(cacheDir.path, 'exports', 'ready', 'parent_stale.zip'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('parent-export-before-child');
+      final tokenBeforeChild = h.controller.captureVerifiedExportScope()!;
+      failDelete = true;
+
+      await h.controller.enterChildMode(childA);
+
+      // Must fail closed into containmentLocked (zero Child Mode UI, zero Parent Mode UI,
+      // zero relaxation of Child Mode containment, committed SQLite session preserved!).
+      expect(h.controller.isExportScopeStillValid(tokenBeforeChild), isFalse);
+      final childFailState = h.container.read(sessionContainmentProvider);
+      expect(
+        childFailState.status,
+        equals(ColdStartContainmentStatus.containmentLocked),
+      );
+      expect(childFailState.allowsProtectedUi, isFalse);
+      expect(childFailState.allowsExitPathAPinAttempt, isFalse);
+      expect(h.container.read(activeFamilyProvider), isNull);
+      expect(h.container.read(activeChildModeProvider), isNull);
+      expect(h.controller.captureVerifiedExportScope(), isNull);
+      expect(parentStaleBeforeChild.existsSync(), isTrue);
+      expect(
+        (await cacheManager.waitForPendingPurges())!.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+      expect(
+        await db.readMetadata(ActiveChildModeNotifier.activeSessionKey),
+        isNotNull,
+      );
+
+      // Clear fault & retry via rehydrate(): cleans cache & restores verifiedChildMode!
+      failDelete = false;
+      await h.controller.rehydrate();
+      expect(parentStaleBeforeChild.existsSync(), isFalse);
+      expect(await cacheManager.listReadyExportFiles(), isEmpty);
+      final childRecovered = h.container.read(sessionContainmentProvider);
+      expect(
+        childRecovered.status,
+        equals(ColdStartContainmentStatus.verifiedChildMode),
+      );
+      expect(childRecovered.allowsProtectedUi, isTrue);
+      expect(h.container.read(activeChildModeProvider), equals(childA));
     });
   });
 }

@@ -151,6 +151,7 @@ final class ExportCacheManager {
   final _ExportCacheMutex _mutex = _ExportCacheMutex();
   int _latestInvalidatedEpoch = 0;
   int _purgeInvocationCount = 0;
+  int _pendingPurgeCount = 0;
   ExportCachePurgeResult? _lastPurgeResult;
   bool _hasUnverifiedPurgeFailure = false;
   Future<ExportCachePurgeResult?> _pendingPurges =
@@ -160,6 +161,14 @@ final class ExportCacheManager {
   int get purgeInvocationCount => _purgeInvocationCount;
   ExportCachePurgeResult? get lastPurgeResult => _lastPurgeResult;
   bool get hasUnverifiedPurgeFailure => _hasUnverifiedPurgeFailure;
+
+  /// True while at least one export cache purge is queued or executing (`R47-03`).
+  bool get hasInFlightPurge => _pendingPurgeCount > 0;
+
+  /// True ONLY when no export cache purge is queued/in-flight AND no prior
+  /// purge ended in an unverified failure (`R47-03`).
+  bool get isCacheBarrierClean =>
+      !hasInFlightPurge && !_hasUnverifiedPurgeFailure;
 
   /// Synchronously (`0 await`) advances [_latestInvalidatedEpoch] so any
   /// in-flight export worker is fenced out of `ready/`, even if filesystem
@@ -272,12 +281,20 @@ final class ExportCacheManager {
 
   /// Synchronous (`0 await`) hook called by `SessionLifecycleController` on
   /// sign-out, actor switch, family switch, revocation, or Child Mode entry
-  /// (`C1-I09`, `R44-03`, `R47-01`).
+  /// (`C1-I09`, `R44-03`, `R47-01`, `R47-03`).
   ///
-  /// Immediately advances `_latestInvalidatedEpoch` BEFORE any filesystem I/O
-  /// so any in-flight export worker is fenced out of `ready/`, and queues an
-  /// authoritative, verifiable purge + share-grant revocation under [_mutex].
-  void onScopeInvalidated({required int newEpoch, required String reason}) {
+  /// Immediately advances `_latestInvalidatedEpoch` and increments
+  /// `_pendingPurgeCount` BEFORE any filesystem I/O so any in-flight export
+  /// worker is fenced out of `ready/`, and queues an authoritative, verifiable
+  /// purge + share-grant revocation under [_mutex].
+  ///
+  /// Returns the queued [Future<ExportCachePurgeResult>] so runtime transition
+  /// barriers (e.g. `switchActiveFamily`, `enterChildMode`, actor switch) can
+  /// await the exact same purge without scheduling duplicate work.
+  Future<ExportCachePurgeResult> onScopeInvalidated({
+    required int newEpoch,
+    required String reason,
+  }) {
     advanceInvalidatedEpoch(newEpoch);
     final future = purgeExportsAndRevokeGrants(reason: reason);
     final prev = _pendingPurges;
@@ -286,6 +303,7 @@ final class ExportCacheManager {
       return await future;
     }();
     unawaited(future);
+    return future;
   }
 
   /// Awaits all currently queued scope-invalidation purges deterministically and
@@ -315,93 +333,98 @@ final class ExportCacheManager {
   Future<ExportCachePurgeResult> purgeExportsAndRevokeGrants({
     required String reason,
   }) {
+    _pendingPurgeCount++;
     return _mutex.run(() async {
-      _purgeInvocationCount++;
       try {
-        if (onBeforePurgeDeleteForTest != null) {
-          await onBeforePurgeDeleteForTest!();
+        _purgeInvocationCount++;
+        try {
+          if (onBeforePurgeDeleteForTest != null) {
+            await onBeforePurgeDeleteForTest!();
+          }
+        } catch (e) {
+          final res = ExportCachePurgeResult(
+            status: ExportCachePurgeStatus.failedIncomplete,
+            reason: reason,
+            errorSummary: 'Pre-purge hook failed: $e',
+          );
+          _recordPurgeResult(res);
+          return res;
         }
-      } catch (e) {
-        final res = ExportCachePurgeResult(
-          status: ExportCachePurgeStatus.failedIncomplete,
-          reason: reason,
-          errorSummary: 'Pre-purge hook failed: $e',
+
+        // Start bounded share revocation immediately without awaiting it prior
+        // to deleting local ready/staging artifacts (`R47-01` #7).
+        final revokeFuture = _invokeShareRevokeBounded();
+
+        final resolved = await _resolveExportsRootDir(create: false);
+        final root = resolved.dir;
+        if (root == null) {
+          final revoke = await revokeFuture;
+          final errorParts = <String>[
+            if (resolved.error != null) resolved.error!,
+            if (!revoke.ok && revoke.error != null) revoke.error!,
+          ];
+          final res = ExportCachePurgeResult(
+            status: ExportCachePurgeStatus.cacheDirectoryUnavailable,
+            reason: reason,
+            shareRevocationSucceeded: revoke.ok,
+            errorSummary: errorParts.isEmpty
+                ? 'Cache directory unavailable.'
+                : errorParts.join(' '),
+          );
+          _recordPurgeResult(res);
+          return res;
+        }
+
+        final readyOutcome = _purgeAndVerifyChildDir(
+          Directory(p.join(root.path, readyDirName)),
         );
-        _recordPurgeResult(res);
-        return res;
-      }
+        final stagingOutcome = _purgeAndVerifyChildDir(
+          Directory(p.join(root.path, stagingDirName)),
+        );
 
-      // Start bounded share revocation immediately without awaiting it prior
-      // to deleting local ready/staging artifacts (`R47-01` #7).
-      final revokeFuture = _invokeShareRevokeBounded();
-
-      final resolved = await _resolveExportsRootDir(create: false);
-      final root = resolved.dir;
-      if (root == null) {
         final revoke = await revokeFuture;
+
+        final combinedFailedPaths = List<String>.unmodifiable([
+          ...readyOutcome.failedPaths,
+          ...stagingOutcome.failedPaths,
+        ]);
+        final localHasFailure =
+            combinedFailedPaths.isNotEmpty ||
+            readyOutcome.remaining > 0 ||
+            stagingOutcome.remaining > 0 ||
+            readyOutcome.error != null ||
+            stagingOutcome.error != null;
+
+        final ExportCachePurgeStatus status;
+        if (localHasFailure) {
+          status = ExportCachePurgeStatus.failedIncomplete;
+        } else if (!revoke.ok) {
+          status = ExportCachePurgeStatus.localCacheCleanShareRevokeDegraded;
+        } else {
+          status = ExportCachePurgeStatus.verifiedClean;
+        }
+
         final errorParts = <String>[
-          if (resolved.error != null) resolved.error!,
+          if (readyOutcome.error != null) readyOutcome.error!,
+          if (stagingOutcome.error != null) stagingOutcome.error!,
           if (!revoke.ok && revoke.error != null) revoke.error!,
         ];
+
         final res = ExportCachePurgeResult(
-          status: ExportCachePurgeStatus.cacheDirectoryUnavailable,
+          status: status,
           reason: reason,
+          deletedEntryCount: readyOutcome.deleted + stagingOutcome.deleted,
+          remainingReadyCount: readyOutcome.remaining,
+          remainingStagingCount: stagingOutcome.remaining,
+          failedPaths: combinedFailedPaths,
           shareRevocationSucceeded: revoke.ok,
-          errorSummary: errorParts.isEmpty
-              ? 'Cache directory unavailable.'
-              : errorParts.join(' '),
+          errorSummary: errorParts.isEmpty ? null : errorParts.join(' | '),
         );
         _recordPurgeResult(res);
         return res;
+      } finally {
+        _pendingPurgeCount--;
       }
-
-      final readyOutcome = _purgeAndVerifyChildDir(
-        Directory(p.join(root.path, readyDirName)),
-      );
-      final stagingOutcome = _purgeAndVerifyChildDir(
-        Directory(p.join(root.path, stagingDirName)),
-      );
-
-      final revoke = await revokeFuture;
-
-      final combinedFailedPaths = List<String>.unmodifiable([
-        ...readyOutcome.failedPaths,
-        ...stagingOutcome.failedPaths,
-      ]);
-      final localHasFailure =
-          combinedFailedPaths.isNotEmpty ||
-          readyOutcome.remaining > 0 ||
-          stagingOutcome.remaining > 0 ||
-          readyOutcome.error != null ||
-          stagingOutcome.error != null;
-
-      final ExportCachePurgeStatus status;
-      if (localHasFailure) {
-        status = ExportCachePurgeStatus.failedIncomplete;
-      } else if (!revoke.ok) {
-        status = ExportCachePurgeStatus.localCacheCleanShareRevokeDegraded;
-      } else {
-        status = ExportCachePurgeStatus.verifiedClean;
-      }
-
-      final errorParts = <String>[
-        if (readyOutcome.error != null) readyOutcome.error!,
-        if (stagingOutcome.error != null) stagingOutcome.error!,
-        if (!revoke.ok && revoke.error != null) revoke.error!,
-      ];
-
-      final res = ExportCachePurgeResult(
-        status: status,
-        reason: reason,
-        deletedEntryCount: readyOutcome.deleted + stagingOutcome.deleted,
-        remainingReadyCount: readyOutcome.remaining,
-        remainingStagingCount: stagingOutcome.remaining,
-        failedPaths: combinedFailedPaths,
-        shareRevocationSucceeded: revoke.ok,
-        errorSummary: errorParts.isEmpty ? null : errorParts.join(' | '),
-      );
-      _recordPurgeResult(res);
-      return res;
     });
   }
 
@@ -455,11 +478,13 @@ final class ExportCacheManager {
 
       // FINAL SYNCHRONOUS PUBLICATION GATE (ZERO intervening `await` before renameSync!):
       if (scopeToken.exportCacheEpoch < _latestInvalidatedEpoch ||
+          _hasUnverifiedPurgeFailure ||
+          _pendingPurgeCount > 0 ||
           !isScopeStillValid()) {
         _deleteFileBestEffort(canonicalStagingFile);
         return const ExportCachePublishResult(
           status: ExportCachePublishStatus.abortedScopeChanged,
-          reason: 'Export scope or exportCacheEpoch invalidated before ready/ publication; staging file deleted.',
+          reason: 'Export scope, exportCacheEpoch, or runtime purge barrier invalidated before ready/ publication; staging file deleted.',
         );
       }
 
