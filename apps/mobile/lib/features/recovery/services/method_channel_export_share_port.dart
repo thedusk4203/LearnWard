@@ -128,10 +128,23 @@ final class MethodChannelExportSharePort implements ExportSharePort {
     final response = await _channel.invokeMethod<dynamic>(
       methodRevokeActiveGrantsAndPurge,
     );
-    if (response is Map && response['ok'] == false) {
+    if (response is! Map) {
       throw PlatformException(
-        code: 'REVOKE_FAILED',
-        message: 'Native share grant revocation reported failure.',
+        code: 'REVOKE_INVALID_RESPONSE',
+        message: 'Native share grant revocation returned null or malformed acknowledgement.',
+      );
+    }
+    final okValue = response['ok'];
+    if (okValue is! bool || !okValue) {
+      final rawReason = response['reason'];
+      final reason = rawReason is String && rawReason.trim().isNotEmpty
+          ? rawReason.trim()
+          : (okValue == false
+                ? 'Native share grant revocation reported failure.'
+                : 'Native share grant revocation returned missing or non-boolean ok acknowledgement.');
+      throw PlatformException(
+        code: okValue == false ? 'REVOKE_FAILED' : 'REVOKE_INVALID_RESPONSE',
+        message: reason,
       );
     }
   }

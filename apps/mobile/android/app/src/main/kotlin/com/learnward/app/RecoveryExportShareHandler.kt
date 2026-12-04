@@ -14,8 +14,6 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
-import java.util.Collections
-import java.util.LinkedHashSet
 
 /**
  * Pure confinement validator for Android recovery export sharing (`docs/27 §5.2, §6.5`,
@@ -127,13 +125,18 @@ object RecoveryExportPathValidator {
  * - Strictly validates file confinement under `cacheDir/exports/ready/`.
  * - Issues narrowly scoped `FileProvider` content URIs with
  *   `FLAG_GRANT_READ_URI_PERMISSION` only.
- * - Tracks every active granted URI and immediately revokes all grants via
- *   `Context.revokeUriPermission` on `revokeActiveGrantsAndPurge`.
- * - Never includes PII, tokens, or raw secrets in intents or logs.
+ * - Tracks every active granted URI through [RecoveryGrantRevocationCoordinator]
+ *   and reports verifiable, redacted revocation outcomes (`R48-01`).
+ * - Retains any failed URIs for subsequent revocation retries and never claims
+ *   success when OS revocation fails.
+ * - Never includes PII, tokens, raw URIs, or raw paths in intents or diagnostics.
  */
 class RecoveryExportShareHandler(
     private var activity: Activity?,
     private val appContext: Context,
+    uriRevoker: (Uri) -> Unit = { uri ->
+        appContext.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    },
 ) : MethodChannel.MethodCallHandler {
 
     companion object {
@@ -143,10 +146,10 @@ class RecoveryExportShareHandler(
 
     private var channel: MethodChannel? = null
     private val lock = Any()
-    private val activeGrantedUris: MutableSet<Uri> =
-        Collections.synchronizedSet(LinkedHashSet())
+    private val grantCoordinator = RecoveryGrantRevocationCoordinator(uriRevoker)
     private var pendingShareResult: MethodChannel.Result? = null
     private var pendingShareRevoked: Boolean = false
+    private var lastRevocationOutcome: RecoveryGrantRevocationResult? = null
 
     fun attach(messenger: BinaryMessenger) {
         detach()
@@ -219,7 +222,8 @@ class RecoveryExportShareHandler(
             }
             pendingShareResult = result
             pendingShareRevoked = false
-            activeGrantedUris.add(contentUri)
+            lastRevocationOutcome = null
+            grantCoordinator.track(contentUri)
         }
 
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -237,7 +241,8 @@ class RecoveryExportShareHandler(
         try {
             hostActivity.startActivityForResult(chooserIntent, REQUEST_CODE_SHARE_EXPORT)
         } catch (_: ActivityNotFoundException) {
-            revokeSingleUriBestEffort(contentUri)
+            // If single-URI revocation fails, grant remains tracked for retry.
+            grantCoordinator.revokeSingle(contentUri)
             val callback = clearPendingResult()
             callback?.success(
                 mapOf(
@@ -246,7 +251,8 @@ class RecoveryExportShareHandler(
                 ),
             )
         } catch (_: Exception) {
-            revokeSingleUriBestEffort(contentUri)
+            // If single-URI revocation fails, grant remains tracked for retry.
+            grantCoordinator.revokeSingle(contentUri)
             val callback = clearPendingResult()
             callback?.error(
                 "SHARE_LAUNCH_FAILED",
@@ -257,13 +263,8 @@ class RecoveryExportShareHandler(
     }
 
     private fun handleRevokeActiveGrantsAndPurge(result: MethodChannel.Result) {
-        val revokedCount = revokeAllActiveGrantsInternal(failPendingAsScopeInvalidated = true)
-        result.success(
-            mapOf(
-                "ok" to true,
-                "revokedCount" to revokedCount,
-            ),
-        )
+        val outcome = revokeAllActiveGrantsInternal(failPendingAsScopeInvalidated = true)
+        result.success(outcome.toChannelMap())
     }
 
     fun onActivityResult(requestCode: Int, resultCode: Int): Boolean {
@@ -271,23 +272,30 @@ class RecoveryExportShareHandler(
             return false
         }
         val wasRevoked: Boolean
+        val outcomeSnapshot: RecoveryGrantRevocationResult?
         val callback: MethodChannel.Result?
         synchronized(lock) {
             wasRevoked = pendingShareRevoked
+            outcomeSnapshot = lastRevocationOutcome
             callback = pendingShareResult
             pendingShareResult = null
             pendingShareRevoked = false
+            lastRevocationOutcome = null
         }
         if (callback == null) {
             return true
         }
         if (wasRevoked) {
-            callback.success(
+            val payload = if (outcomeSnapshot != null) {
+                RecoveryGrantRevocationCoordinator.buildScopeInvalidatedSharePayload(outcomeSnapshot)
+            } else {
                 mapOf(
                     "status" to "blocked_scope_invalidated",
-                    "reason" to "Scope changed while share chooser was active; URI grants revoked.",
-                ),
-            )
+                    "revocationOk" to false,
+                    "reason" to "Scope changed while share chooser was active; URI grant revocation status unverified.",
+                )
+            }
+            callback.success(payload)
             return true
         }
         val status = if (resultCode == Activity.RESULT_OK) "shared" else "dismissed"
@@ -304,25 +312,16 @@ class RecoveryExportShareHandler(
             val cb = pendingShareResult
             pendingShareResult = null
             pendingShareRevoked = false
+            lastRevocationOutcome = null
             return cb
         }
     }
 
-    private fun revokeSingleUriBestEffort(uri: Uri) {
-        activeGrantedUris.remove(uri)
-        try {
-            appContext.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: Exception) {
-            // Best-effort revocation; caller still tracks failure if channel fails.
-        }
-    }
-
-    private fun revokeAllActiveGrantsInternal(failPendingAsScopeInvalidated: Boolean): Int {
-        val snapshot: List<Uri>
+    private fun revokeAllActiveGrantsInternal(
+        failPendingAsScopeInvalidated: Boolean,
+    ): RecoveryGrantRevocationResult {
         val pendingCallback: MethodChannel.Result?
         synchronized(lock) {
-            snapshot = activeGrantedUris.toList()
-            activeGrantedUris.clear()
             if (failPendingAsScopeInvalidated && pendingShareResult != null) {
                 pendingShareRevoked = true
                 pendingCallback = pendingShareResult
@@ -332,20 +331,17 @@ class RecoveryExportShareHandler(
             }
         }
 
-        for (uri in snapshot) {
-            try {
-                appContext.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {
-                // Continue revoking remaining active URIs.
+        val outcome = grantCoordinator.revokeAllTracked()
+
+        synchronized(lock) {
+            if (failPendingAsScopeInvalidated) {
+                lastRevocationOutcome = outcome
             }
         }
 
         pendingCallback?.success(
-            mapOf(
-                "status" to "blocked_scope_invalidated",
-                "reason" to "Scope invalidated; active FileProvider URI grants revoked.",
-            ),
+            RecoveryGrantRevocationCoordinator.buildScopeInvalidatedSharePayload(outcome),
         )
-        return snapshot.size
+        return outcome
     }
 }
