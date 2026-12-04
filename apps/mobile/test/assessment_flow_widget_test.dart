@@ -18,6 +18,8 @@ import 'package:learnward_domain/learnward_domain.dart';
 import 'package:learnward_test_support/learnward_test_support.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import 'helpers/test_export_cache_override.dart';
+
 class FakeLocalEvidenceFileStore implements LocalEvidenceFileStore {
   final Map<String, List<int>> files = {};
 
@@ -349,6 +351,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
             familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
             childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -462,6 +465,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
             familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
             childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -546,6 +550,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
           familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
           childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -612,6 +617,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
           familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
           childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -700,6 +706,7 @@ void main() {
 
     final container = ProviderContainer(
       overrides: [
+        createTestExportCacheManagerOverride(),
         localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
         parentGateServiceProvider.overrideWithValue(gateService),
         authSessionPortProvider.overrideWithValue(fakeAuth),
@@ -735,6 +742,7 @@ void main() {
     // Create a new container simulating app restart
     final restartContainer = ProviderContainer(
       overrides: [
+        createTestExportCacheManagerOverride(),
         localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
         parentGateServiceProvider.overrideWithValue(gateService),
         authSessionPortProvider.overrideWithValue(fakeAuth),
@@ -769,6 +777,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
             familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
             childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -855,6 +864,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
           familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
           childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -893,6 +903,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
             familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
             childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -1007,6 +1018,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
             familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
             childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -1069,6 +1081,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
             familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
             childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -1151,6 +1164,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
             familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
             childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),
@@ -1342,6 +1356,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(fakeMetadataStore),
             familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
             childProfileRepositoryProvider.overrideWithValue(fakeChildRepo),

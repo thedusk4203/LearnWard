@@ -12,6 +12,8 @@ import 'package:learnward_application/learnward_application.dart';
 import 'package:learnward_domain/learnward_domain.dart';
 import 'package:learnward_test_support/learnward_test_support.dart';
 
+import 'helpers/test_export_cache_override.dart';
+
 class _PresetFamilyNotifier extends ActiveFamilyNotifier {
   _PresetFamilyNotifier(this._preset);
   final Family? _preset;
@@ -87,6 +89,7 @@ void main() {
               authSessionPortProvider.overrideWithValue(
                 FakeAuthSessionPort(activeUserId: 'user-smith'),
               ),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(
                 ParentGateService(store, runInIsolate: false),
@@ -136,6 +139,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
             ],
@@ -242,6 +246,7 @@ void main() {
               authSessionPortProvider.overrideWithValue(
                 FakeAuthSessionPort(activeUserId: 'user-smith'),
               ),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
               familyRepositoryProvider.overrideWithValue(fakeFamilyRepo),
@@ -275,6 +280,7 @@ void main() {
           ProviderScope(
             key: UniqueKey(),
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
             ],
@@ -358,6 +364,7 @@ void main() {
               authSessionPortProvider.overrideWithValue(
                 FakeAuthSessionPort(activeUserId: 'user-smith'),
               ),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(
                 ParentGateService(store, runInIsolate: false),

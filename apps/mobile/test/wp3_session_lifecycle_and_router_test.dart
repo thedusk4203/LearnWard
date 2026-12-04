@@ -30,6 +30,8 @@ import 'package:learnward_test_support/learnward_test_support.dart';
 import 'package:path/path.dart' as p;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'helpers/test_export_cache_override.dart';
+
 void _ensureSqliteInitialized() {
   if (Platform.isWindows) {
     try {
@@ -297,6 +299,7 @@ void main() {
             ProviderScope(
               overrides: [
                 authSessionPortProvider.overrideWithValue(fakeAuth),
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(store),
                 containmentAuthorizationVerifierProvider.overrideWithValue(
                   FakeContainmentAuthorizationVerifier(
@@ -374,6 +377,7 @@ void main() {
           ProviderScope(
             overrides: [
               authSessionPortProvider.overrideWithValue(fakeAuth),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               containmentAuthorizationVerifierProvider.overrideWithValue(
                 verifier,
@@ -490,6 +494,7 @@ void main() {
         final container = ProviderContainer(
           overrides: [
             authSessionPortProvider.overrideWithValue(fakeAuth),
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(store),
             containmentAuthorizationVerifierProvider.overrideWithValue(
               FakeContainmentAuthorizationVerifier(
@@ -605,6 +610,7 @@ void main() {
           ProviderScope(
             overrides: [
               authSessionPortProvider.overrideWithValue(fakeAuth),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               pendingRewardCommandStoreProvider.overrideWithValue(commandStore),
               localDraftStoreProvider.overrideWithValue(draftStore),
@@ -712,6 +718,7 @@ void main() {
           ProviderScope(
             overrides: [
               authSessionPortProvider.overrideWithValue(fakeAuth),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               rewardRepositoryProvider.overrideWithValue(rewardRepo),
               growthRepositoryProvider.overrideWithValue(
@@ -784,6 +791,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
           restrictedShellSignOutProvider.overrideWithValue(() async {
@@ -889,6 +897,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
           restrictedShellSignOutProvider.overrideWithValue(() async {
@@ -971,6 +980,7 @@ void main() {
       );
       final container = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           pendingRewardCommandStoreProvider.overrideWithValue(db),
           localDraftStoreProvider.overrideWithValue(db),
@@ -1049,6 +1059,7 @@ void main() {
       );
       final container = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           pendingRewardCommandStoreProvider.overrideWithValue(db),
           localDraftStoreProvider.overrideWithValue(db),
@@ -1177,6 +1188,7 @@ void main() {
 
       final container1 = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           pendingRewardCommandStoreProvider.overrideWithValue(db),
           localDraftStoreProvider.overrideWithValue(db),
@@ -1227,6 +1239,7 @@ void main() {
       );
       final container2 = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db2),
           pendingRewardCommandStoreProvider.overrideWithValue(db2),
           localDraftStoreProvider.overrideWithValue(db2),
@@ -1352,6 +1365,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
           parentGateServiceProvider.overrideWithValue(
@@ -1431,6 +1445,7 @@ void main() {
           ProviderScope(
             overrides: [
               authSessionPortProvider.overrideWithValue(fakeAuth),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               containmentAuthorizationVerifierProvider.overrideWithValue(
                 FakeContainmentAuthorizationVerifier(
@@ -1483,6 +1498,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(
             FakeContainmentAuthorizationVerifier(
@@ -1571,6 +1587,7 @@ void main() {
       final pairedContainer = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(pairedAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(pairedStore),
           localDraftStoreProvider.overrideWithValue(draftStore),
           containmentAuthorizationVerifierProvider.overrideWithValue(
@@ -1642,6 +1659,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
           parentGateServiceProvider.overrideWithValue(
@@ -1756,6 +1774,7 @@ void main() {
       final legacyContainer = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(legacyStore),
           legacyOutboxProvenanceSourceProvider.overrideWithValue(
             legacyProvenance,
@@ -1849,6 +1868,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           legacyOutboxProvenanceSourceProvider.overrideWithValue(provenance),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
@@ -1942,6 +1962,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
         ],
@@ -2015,6 +2036,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
         ],
@@ -2090,6 +2112,7 @@ void main() {
         final container = ProviderContainer(
           overrides: [
             authSessionPortProvider.overrideWithValue(fakeAuth),
+            createTestExportCacheManagerOverride(),
             localMetadataStoreProvider.overrideWithValue(store),
             restrictedShellSignOutProvider.overrideWithValue(() async {
               signOutCalls++;
@@ -2140,6 +2163,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           restrictedShellSignOutProvider.overrideWithValue(() async {
             signOutCalls++;
@@ -2263,6 +2287,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(
@@ -2426,6 +2451,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           localDraftStoreProvider.overrideWithValue(db),
           pendingRewardCommandStoreProvider.overrideWithValue(db),
@@ -2608,6 +2634,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(
@@ -2768,6 +2795,7 @@ void main() {
       final c1 = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db1),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(
@@ -2810,6 +2838,7 @@ void main() {
       final c2 = ProviderContainer(
         overrides: [
           authSessionPortProvider.overrideWithValue(fakeAuth),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db2),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(

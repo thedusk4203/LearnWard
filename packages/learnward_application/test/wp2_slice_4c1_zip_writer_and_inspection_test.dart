@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:learnward_application/learnward_application.dart';
@@ -95,7 +96,14 @@ void main() {
       );
     });
 
-    test('C1-35: enforces maxEvidenceEntryBytes, maxJsonEntryBytes, maxEntryCount, and maxTotalBundleBytes fail-closed', () {
+    test('C1-35: enforces exact approved limits (10 MiB evidence, 5 MiB JSON, 500 entries, 100 MiB total, 64 KiB chunks) fail-closed', () {
+      const defaults = ExportBundleLimits();
+      expect(defaults.maxEvidenceEntryBytes, equals(10 * 1024 * 1024));
+      expect(defaults.maxJsonEntryBytes, equals(5 * 1024 * 1024));
+      expect(defaults.maxEntryCount, equals(500));
+      expect(defaults.maxTotalBundleBytes, equals(100 * 1024 * 1024));
+      expect(defaults.chunkSizeBytes, equals(64 * 1024));
+
       // 1. maxJsonEntryBytes
       final z1 = ZipStoreBundleWriter.create(
         outputPath: '${tempDir.path}/lim_json.zip',
@@ -216,16 +224,25 @@ void main() {
       );
 
       final rssBefore = ProcessInfo.currentRss;
+      var peakRssBytes = rssBefore;
+      var maxChunkBytesWritten = 0;
       var chunkCallbacks = 0;
       final readRaf = sourceFile.openSync(mode: FileMode.read);
       try {
         for (var idx = 1; idx <= 6; idx++) {
           final item = idx.toString().padLeft(4, '0');
+          var prevBytesForFile = 0;
           writer.addStreamedFileEntry(
             entryPath: 'evidence/item_$item/canonical.jpg',
             sourceRaf: readRaf,
             expectedByteLength: fileSize,
-            onChunkWrittenForTest: (_) => chunkCallbacks++,
+            onChunkWrittenForTest: (cumulativeBytes) {
+              final chunkDelta = cumulativeBytes - prevBytesForFile;
+              prevBytesForFile = cumulativeBytes;
+              chunkCallbacks++;
+              maxChunkBytesWritten = math.max(maxChunkBytesWritten, chunkDelta);
+              peakRssBytes = math.max(peakRssBytes, ProcessInfo.currentRss);
+            },
           );
         }
         final finalized = writer.finalize();
@@ -237,13 +254,20 @@ void main() {
 
       // 6 files * 64 chunks (64 KiB each) = 384 streaming chunk operations!
       expect(chunkCallbacks, equals(6 * 64));
+      expect(
+        maxChunkBytesWritten,
+        equals(ExportBundleLimits.defaultChunkSizeBytes),
+      );
 
       // Verify independently via streaming ZipStoreArchiveVerifier.
       final verified = ZipStoreArchiveVerifier.verifyFile(zipPath);
       expect(verified.entries.length, equals(6));
       expect(verified.totalUncompressedBytes, equals(6 * fileSize));
       final rssAfter = ProcessInfo.currentRss;
-      // Working-set growth during streaming 24 MiB stays well under 16 MiB!
+      peakRssBytes = math.max(peakRssBytes, rssAfter);
+      // Mid-stream peak & post-stream working-set delta during streaming 24 MiB
+      // stays well below 16 MiB!
+      expect(peakRssBytes - rssBefore, lessThan(16 * 1024 * 1024));
       expect(rssAfter - rssBefore, lessThan(16 * 1024 * 1024));
 
       // Independent third-party PKZIP reader check (Python standard library zipfile)
@@ -543,7 +567,384 @@ void main() {
       expect(arbiterStub.mutationCallCount, equals(0));
       expect((await draftStore.getLocalDraft('d-legacy'))!.actorUserId, isNull);
     });
+
+    test('R47-02: strict PendingRewardCommandStore rejects unscoped listPendingCommands() and inspection scopes to trimmedFamilyId with zero writes', () async {
+      final metadataStore = InMemoryLocalMetadataStore();
+      final draftStore = TestLocalDraftStore(metadataStore: metadataStore);
+      final backingCommandStore = InMemoryPendingRewardCommandStore(
+        metadataStore: metadataStore,
+      );
+      final strictCommandStore = _StrictFamilyScopedCommandStore(
+        backingCommandStore,
+      );
+
+      PendingRewardCommand mkCmd({
+        required String id,
+        required String familyId,
+        String childId = 'child-active-1',
+        String? actorUserId = 'adult-a',
+        CommandDispatchState dispatchState =
+            CommandDispatchState.neverDispatched,
+        CommandRecoveryState recoveryState = CommandRecoveryState.active,
+        String? lastErrorMessage,
+      }) {
+        return PendingRewardCommand(
+          commandId: id,
+          operation: RewardCommandOperation.redeemReward,
+          familyId: familyId,
+          childId: childId,
+          rewardId: 'rew-1',
+          createdAt: nowUtc,
+          actorUserId: actorUserId,
+          actorRole: actorUserId == null ? null : 'owner',
+          dispatchState: dispatchState,
+          recoveryState: recoveryState,
+          lastErrorMessage: lastErrorMessage,
+        );
+      }
+
+      // Authorized Family A records: active, quarantined, legacy/unbound, archived child.
+      await backingCommandStore.savePendingCommand(
+        mkCmd(id: 'cmd-a-active', familyId: 'fam-a'),
+      );
+      await backingCommandStore.savePendingCommand(
+        mkCmd(
+          id: 'cmd-a-quarantined',
+          familyId: 'fam-a',
+          childId: 'child-archived-99',
+          recoveryState: CommandRecoveryState.quarantinedUnknownOutcome,
+        ),
+      );
+      await backingCommandStore.savePendingCommand(
+        mkCmd(
+          id: 'cmd-a-legacy-unbound',
+          familyId: 'fam-a',
+          actorUserId: null,
+          dispatchState: CommandDispatchState.unknownLegacy,
+        ),
+      );
+      // Foreign Family B and empty-family rows: MUST be excluded at query + app filter.
+      await backingCommandStore.savePendingCommand(
+        mkCmd(id: 'cmd-b-foreign', familyId: 'fam-b'),
+      );
+      await backingCommandStore.savePendingCommand(
+        mkCmd(id: 'cmd-empty-corrupt', familyId: ''),
+      );
+
+      final inspectionService = ManualRecoveryInspectionService(
+        draftStore: draftStore,
+        commandStore: strictCommandStore,
+        clock: FixedClock(nowUtc),
+      );
+
+      final snap = await inspectionService.inspectForVerifiedFamily(
+        verifiedFamilyId: ' fam-a ',
+        verifiedActorUserId: 'adult-a',
+        activeChildNamesById: const {'child-active-1': 'Maya'},
+      );
+
+      // Strict contract check: familyId was passed trimmed & never null!
+      expect(strictCommandStore.recordedListFamilyIds, equals(['fam-a']));
+      expect(strictCommandStore.writeMethodCallCount, equals(0));
+      expect(
+        snap.commands.map((c) => c.command.commandId).toSet(),
+        equals({'cmd-a-active', 'cmd-a-quarantined', 'cmd-a-legacy-unbound'}),
+      );
+      expect(
+        snap.commands
+            .firstWhere((c) => c.command.commandId == 'cmd-a-quarantined')
+            .isArchivedChild,
+        isTrue,
+      );
+      expect(
+        snap.commands
+            .firstWhere((c) => c.command.commandId == 'cmd-a-legacy-unbound')
+            .isLegacyUnbound,
+        isTrue,
+      );
+
+      // Unscoped call directly on the strict test double throws StateError!
+      expect(() => strictCommandStore.listPendingCommands(), throwsStateError);
+    });
   });
+}
+
+/// Strict test double enforcing `R47-02` (`C1-I02`): rejects any call to
+/// [listPendingCommands] with `familyId == null` or empty, and counts writes.
+final class _StrictFamilyScopedCommandStore
+    implements PendingRewardCommandStore {
+  _StrictFamilyScopedCommandStore(this._delegate);
+
+  final PendingRewardCommandStore _delegate;
+  final List<String?> recordedListFamilyIds = <String?>[];
+  int writeMethodCallCount = 0;
+
+  @override
+  Future<List<PendingRewardCommand>> listPendingCommands({
+    String? familyId,
+    String? childId,
+    CommandRecoveryState? recoveryState,
+    CommandDispatchState? dispatchState,
+  }) async {
+    recordedListFamilyIds.add(familyId);
+    if (familyId == null || familyId.trim().isEmpty) {
+      throw StateError(
+        'R47-02 violation: listPendingCommands invoked without a non-empty familyId.',
+      );
+    }
+    return _delegate.listPendingCommands(
+      familyId: familyId,
+      childId: childId,
+      recoveryState: recoveryState,
+      dispatchState: dispatchState,
+    );
+  }
+
+  @override
+  Future<PendingRewardCommand?> getPendingCommand(String commandId) =>
+      _delegate.getPendingCommand(commandId);
+
+  @override
+  Future<PendingRewardCommand?> findPendingSpinCommand({
+    required String familyId,
+    required String childId,
+    CommandRecoveryState? recoveryState = CommandRecoveryState.active,
+    String? actorUserId,
+  }) => _delegate.findPendingSpinCommand(
+    familyId: familyId,
+    childId: childId,
+    recoveryState: recoveryState,
+    actorUserId: actorUserId,
+  );
+
+  @override
+  Future<PendingRewardCommand?> findPendingRedeemCommand({
+    required String familyId,
+    required String childId,
+    required String rewardId,
+    CommandRecoveryState? recoveryState = CommandRecoveryState.active,
+    String? actorUserId,
+  }) => _delegate.findPendingRedeemCommand(
+    familyId: familyId,
+    childId: childId,
+    rewardId: rewardId,
+    recoveryState: recoveryState,
+    actorUserId: actorUserId,
+  );
+
+  @override
+  Future<PendingRewardCommand?> findPendingRedemptionCommand({
+    required RewardCommandOperation operation,
+    required String redemptionId,
+    CommandRecoveryState? recoveryState = CommandRecoveryState.active,
+    String? actorUserId,
+  }) => _delegate.findPendingRedemptionCommand(
+    operation: operation,
+    redemptionId: redemptionId,
+    recoveryState: recoveryState,
+    actorUserId: actorUserId,
+  );
+
+  @override
+  Future<List<PendingRewardCommand>> listClaimableCommands({
+    required String actorUserId,
+    required int limit,
+    DateTime? now,
+    String? familyId,
+  }) => _delegate.listClaimableCommands(
+    actorUserId: actorUserId,
+    limit: limit,
+    now: now,
+    familyId: familyId,
+  );
+
+  @override
+  Future<List<PendingRewardCommand>> listMismatchedActiveCommands({
+    required String familyId,
+    required String authenticatedActorId,
+    required int limit,
+    DateTime? now,
+  }) => _delegate.listMismatchedActiveCommands(
+    familyId: familyId,
+    authenticatedActorId: authenticatedActorId,
+    limit: limit,
+    now: now,
+  );
+
+  @override
+  Future<List<PendingRewardCommand>> listPausedOriginalActorCommands({
+    required String familyId,
+    required String authenticatedActorId,
+    required int limit,
+    DateTime? now,
+  }) => _delegate.listPausedOriginalActorCommands(
+    familyId: familyId,
+    authenticatedActorId: authenticatedActorId,
+    limit: limit,
+    now: now,
+  );
+
+  @override
+  Future<RegisterFreshCommandResult> registerFreshCommand({
+    required PendingRewardCommand command,
+    DateTime? now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.registerFreshCommand(command: command, now: now);
+  }
+
+  @override
+  Future<void> savePendingCommand(
+    PendingRewardCommand command, {
+    DateTime? now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.savePendingCommand(command, now: now);
+  }
+
+  @override
+  Future<void> deletePendingCommand(String commandId) {
+    writeMethodCallCount++;
+    return _delegate.deletePendingCommand(commandId);
+  }
+
+  @override
+  Future<String?> acquireClaim({
+    required String commandId,
+    required String actorUserId,
+    required Duration leaseDuration,
+    DateTime? now,
+    String? overrideLeaseToken,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.acquireClaim(
+      commandId: commandId,
+      actorUserId: actorUserId,
+      leaseDuration: leaseDuration,
+      now: now,
+      overrideLeaseToken: overrideLeaseToken,
+    );
+  }
+
+  @override
+  Future<bool> releaseClaim({
+    required String commandId,
+    required String leaseToken,
+    required DateTime nextAttemptAt,
+    String? lastErrorMessage,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.releaseClaim(
+      commandId: commandId,
+      leaseToken: leaseToken,
+      nextAttemptAt: nextAttemptAt,
+      lastErrorMessage: lastErrorMessage,
+    );
+  }
+
+  @override
+  Future<bool> markPossiblyDispatched({
+    required String commandId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    required DateTime now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.markPossiblyDispatched(
+      commandId: commandId,
+      leaseToken: leaseToken,
+      authenticatedActorId: authenticatedActorId,
+      now: now,
+    );
+  }
+
+  @override
+  Future<bool> completeCommand({
+    required String commandId,
+    required String leaseToken,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.completeCommand(
+      commandId: commandId,
+      leaseToken: leaseToken,
+    );
+  }
+
+  @override
+  Future<bool> transitionRecoveryState({
+    required String commandId,
+    required String leaseToken,
+    required CommandRecoveryState newState,
+    String? lastErrorMessage,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.transitionRecoveryState(
+      commandId: commandId,
+      leaseToken: leaseToken,
+      newState: newState,
+      lastErrorMessage: lastErrorMessage,
+    );
+  }
+
+  @override
+  Future<bool> pauseMismatchedActorCommand({
+    required String commandId,
+    required String familyId,
+    required String authenticatedActorId,
+    String? mismatchReason,
+    DateTime? now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.pauseMismatchedActorCommand(
+      commandId: commandId,
+      familyId: familyId,
+      authenticatedActorId: authenticatedActorId,
+      mismatchReason: mismatchReason,
+      now: now,
+    );
+  }
+
+  @override
+  Future<bool> resumeOriginalActorCommand({
+    required String commandId,
+    required String familyId,
+    required String authenticatedActorId,
+    DateTime? now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.resumeOriginalActorCommand(
+      commandId: commandId,
+      familyId: familyId,
+      authenticatedActorId: authenticatedActorId,
+      now: now,
+    );
+  }
+
+  @override
+  Future<CommandAbandonmentOutcome> abandonCommandAtomically({
+    required String commandId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required PendingRewardCommand expectedCommand,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.abandonCommandAtomically(
+      commandId: commandId,
+      verifiedFamilyId: verifiedFamilyId,
+      authenticatedActorId: authenticatedActorId,
+      expectedCommand: expectedCommand,
+      commitFenceEpoch: commitFenceEpoch,
+      now: now,
+      preCommitGuard: preCommitGuard,
+      onBeforePreCommitGuard: onBeforePreCommitGuard,
+      onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
+    );
+  }
 }
 
 final class _NoMutationRecordingArbiterPort

@@ -20,6 +20,8 @@ import 'package:learnward_domain/learnward_domain.dart';
 import 'package:learnward_test_support/learnward_test_support.dart';
 import 'package:path/path.dart' as p;
 
+import 'helpers/test_export_cache_override.dart';
+
 void _ensureSqliteInitialized() {
   if (Platform.isWindows) {
     try {
@@ -1891,6 +1893,7 @@ void main() {
             );
           }),
           localEvidenceFileStoreProvider.overrideWithValue(effectiveFileStore),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(effectiveDb),
           localDraftStoreProvider.overrideWithValue(effectiveDraftStore),
           pendingRewardCommandStoreProvider.overrideWithValue(effectiveDb),

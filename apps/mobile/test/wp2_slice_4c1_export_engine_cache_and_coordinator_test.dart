@@ -5,6 +5,7 @@ import 'dart:io';
 
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:learnward/app/bootstrap/app_config.dart';
@@ -140,7 +141,7 @@ LocalAssessmentDraft _buildDraft({
 
 /// Deterministic recording [ExportSharePort] test double for WP2 (`C1-32`).
 final class _RecordingExportSharePort implements ExportSharePort {
-  _RecordingExportSharePort({this.onShare});
+  _RecordingExportSharePort({this.onShare, this.onRevoke});
 
   final Future<ExportShareResult> Function(
     String filePath,
@@ -148,6 +149,7 @@ final class _RecordingExportSharePort implements ExportSharePort {
     String subject,
   )?
   onShare;
+  final Future<void> Function()? onRevoke;
 
   int shareCallCount = 0;
   int revokeCallCount = 0;
@@ -170,6 +172,9 @@ final class _RecordingExportSharePort implements ExportSharePort {
   @override
   Future<void> revokeActiveGrantsAndPurge() async {
     revokeCallCount++;
+    if (onRevoke != null) {
+      await onRevoke!();
+    }
   }
 }
 
@@ -286,17 +291,23 @@ void main() {
     >
     bootHarness({
       AppDatabase? overrideDb,
+      ExportCacheManager? overrideCacheManager,
+      PendingRewardCommandStore? overrideCommandStore,
       _RecordingExportSharePort? overrideSharePort,
       _ConfigurableExportFamilyRepository? overrideFamilyRepo,
       ExportBundleLimits limits = const ExportBundleLimits(),
       bool runRehydrate = true,
+      bool expectVerifiedParentModeOnBoot = true,
     }) async {
       final effectiveDb = overrideDb ?? db;
+      final effectiveCommandStore = overrideCommandStore ?? effectiveDb;
       final sharePort = overrideSharePort ?? _RecordingExportSharePort();
-      final cacheManager = ExportCacheManager(
-        baseCacheDirectory: cacheDir,
-        sharePort: sharePort,
-      );
+      final cacheManager =
+          overrideCacheManager ??
+          ExportCacheManager(
+            baseCacheDirectory: cacheDir,
+            sharePort: sharePort,
+          );
       final familyRepo =
           overrideFamilyRepo ??
           _ConfigurableExportFamilyRepository(
@@ -350,7 +361,9 @@ void main() {
           localEvidenceFileStoreProvider.overrideWithValue(fileStore),
           localMetadataStoreProvider.overrideWithValue(effectiveDb),
           localDraftStoreProvider.overrideWithValue(effectiveDb),
-          pendingRewardCommandStoreProvider.overrideWithValue(effectiveDb),
+          pendingRewardCommandStoreProvider.overrideWithValue(
+            effectiveCommandStore,
+          ),
           familyRepositoryProvider.overrideWithValue(familyRepo),
           authSessionPortProvider.overrideWithValue(authPort),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
@@ -360,7 +373,7 @@ void main() {
             return UnsyncedWorkExportService(
               arbiterPort: ref.read(sessionContainmentProvider.notifier),
               draftStore: effectiveDb,
-              commandStore: effectiveDb,
+              commandStore: effectiveCommandStore,
               evidenceFileStore: fileStore,
               familyRepository: familyRepo,
               authSessionPort: authPort,
@@ -395,10 +408,12 @@ void main() {
       final controller = container.read(sessionContainmentProvider.notifier);
       if (runRehydrate) {
         await controller.rehydrate();
-        expect(
-          container.read(sessionContainmentProvider).status,
-          equals(ColdStartContainmentStatus.verifiedParentMode),
-        );
+        if (expectVerifiedParentModeOnBoot) {
+          expect(
+            container.read(sessionContainmentProvider).status,
+            equals(ColdStartContainmentStatus.verifiedParentMode),
+          );
+        }
       }
 
       return (
@@ -1169,5 +1184,813 @@ void main() {
         isTrue,
       );
     });
+
+    test('R47-01 (a): cold-start file deletion & partial cleanup failures stay fail-closed until retry succeeds without touching draft_evidence/ or allowing stale ready/ recreation', () async {
+      final durablePhoto = await fileStore.saveDurableEvidence(
+        localDraftId: 'd-r47-safe',
+        bytes: _jpegBytes(88),
+        mediaType: 'image/jpeg',
+      );
+      final staleFail =
+          File(p.join(cacheDir.path, 'exports', 'ready', 'stale_fail.zip'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('locked-stale-zip');
+      final staleCleanReady = File(
+        p.join(cacheDir.path, 'exports', 'ready', 'stale_clean.zip'),
+      )..writeAsStringSync('removable-ready-zip');
+      final staleStaging =
+          File(p.join(cacheDir.path, 'exports', 'staging', 'partial.tmp'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('removable-tmp');
+
+      var failDeleteTarget = true;
+      final failingCacheManager = ExportCacheManager(
+        baseCacheDirectory: cacheDir,
+        deleteEntityForTest: (entity) {
+          if (failDeleteTarget && p.basename(entity.path) == 'stale_fail.zip') {
+            throw const FileSystemException('Permission denied (simulated)');
+          }
+          entity.deleteSync(recursive: true);
+        },
+      );
+
+      final h = await bootHarness(
+        overrideCacheManager: failingCacheManager,
+        expectVerifiedParentModeOnBoot: false,
+      );
+      addTearDown(h.container.dispose);
+
+      // Partial failure cleaned removable artifacts while keeping locked file,
+      // yet post-delete verification proved ready/ non-empty -> FAIL-CLOSED!
+      expect(staleCleanReady.existsSync(), isFalse);
+      expect(staleStaging.existsSync(), isFalse);
+      expect(staleFail.existsSync(), isTrue);
+      expect(File(durablePhoto).existsSync(), isTrue);
+
+      final firstPurge = h.cacheManager.lastPurgeResult!;
+      expect(
+        firstPurge.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+      expect(firstPurge.isLocalCacheVerifiedEmpty, isFalse);
+      expect(firstPurge.remainingReadyCount, equals(1));
+      expect(firstPurge.remainingStagingCount, equals(0));
+      expect(
+        firstPurge.failedPaths.any((fp) => fp.endsWith('stale_fail.zip')),
+        isTrue,
+      );
+
+      final state1 = h.container.read(sessionContainmentProvider);
+      expect(
+        state1.status,
+        equals(ColdStartContainmentStatus.authorizationUnverified),
+      );
+      expect(state1.allowsProtectedUi, isFalse);
+      expect(state1.verifiedFamily, isNull);
+      expect(h.controller.captureVerifiedExportScope(), isNull);
+      expect(h.container.read(activeFamilyProvider), isNull);
+
+      final epochDuringFailure = h.cacheManager.latestInvalidatedEpoch;
+      final preRetryStaleToken = ExportScopeToken(
+        actorUserId: 'adult-a',
+        sessionGeneration: 'adult-a:1',
+        verifiedFamilyId: 'fam-a',
+        containmentEpoch: 0,
+        sessionScopeEpoch: 0,
+        exportCacheEpoch: 0,
+        capturedAtUtc: nowUtc,
+      );
+
+      // Clear failure and retry via rehydrate(): now verifiedClean -> ParentMode!
+      failDeleteTarget = false;
+      await h.controller.rehydrate();
+
+      expect(staleFail.existsSync(), isFalse);
+      expect(File(durablePhoto).existsSync(), isTrue);
+      final retryPurge = h.cacheManager.lastPurgeResult!;
+      expect(retryPurge.status, equals(ExportCachePurgeStatus.verifiedClean));
+      expect(retryPurge.isLocalCacheVerifiedEmpty, isTrue);
+      expect(retryPurge.remainingReadyCount, equals(0));
+      expect(retryPurge.remainingStagingCount, equals(0));
+
+      final state2 = h.container.read(sessionContainmentProvider);
+      expect(
+        state2.status,
+        equals(ColdStartContainmentStatus.verifiedParentMode),
+      );
+      expect(state2.allowsProtectedUi, isTrue);
+
+      // Stale worker holding pre-retry ExportScopeToken CANNOT recreate ready/!
+      final staleTmp = await h.cacheManager.allocateStagingFilePath(
+        opaqueExportId: 'pre_retry_worker',
+      );
+      File(staleTmp).writeAsStringSync('stale-worker-bytes');
+      final stalePublish = await h.cacheManager.publishStagedFileAtomically(
+        stagingTmpPath: staleTmp,
+        readyFileName: 'stale_after_retry.zip',
+        scopeToken: preRetryStaleToken,
+        isScopeStillValid: () => true,
+      );
+      expect(epochDuringFailure, greaterThan(0));
+      expect(
+        stalePublish.status,
+        equals(ExportCachePublishStatus.abortedScopeChanged),
+      );
+      expect(await h.cacheManager.listReadyExportFiles(), isEmpty);
+    });
+
+    test('R47-01 (b): inaccessible cache directory resolution and directory enumeration failure remain fail-closed with zero protected UI', () async {
+      // Case 1: MissingPluginException from platform cache resolver
+      final missingPluginCache = ExportCacheManager(
+        baseCacheDirectoryResolver: () async =>
+            throw MissingPluginException('path_provider missing'),
+      );
+      final h1 = await bootHarness(
+        overrideCacheManager: missingPluginCache,
+        expectVerifiedParentModeOnBoot: false,
+      );
+      addTearDown(h1.container.dispose);
+
+      expect(
+        missingPluginCache.lastPurgeResult!.status,
+        equals(ExportCachePurgeStatus.cacheDirectoryUnavailable),
+      );
+      expect(
+        missingPluginCache.lastPurgeResult!.isLocalCacheVerifiedEmpty,
+        isFalse,
+      );
+      final s1 = h1.container.read(sessionContainmentProvider);
+      expect(
+        s1.status,
+        equals(ColdStartContainmentStatus.authorizationUnverified),
+      );
+      expect(s1.allowsProtectedUi, isFalse);
+      expect(h1.controller.captureVerifiedExportScope(), isNull);
+
+      // Case 2: FileSystemException from resolver
+      final fsErrCache = ExportCacheManager(
+        baseCacheDirectoryResolver: () async =>
+            throw const FileSystemException('Cache volume unmounted'),
+      );
+      final h2 = await bootHarness(
+        overrideCacheManager: fsErrCache,
+        expectVerifiedParentModeOnBoot: false,
+      );
+      addTearDown(h2.container.dispose);
+      expect(
+        fsErrCache.lastPurgeResult!.status,
+        equals(ExportCachePurgeStatus.cacheDirectoryUnavailable),
+      );
+      expect(
+        h2.container.read(sessionContainmentProvider).allowsProtectedUi,
+        isFalse,
+      );
+
+      // Case 3: Directory enumeration failure during purge
+      Directory(p.join(cacheDir.path, 'exports', 'ready'))
+          .createSync(recursive: true);
+      final listErrCache = ExportCacheManager(
+        baseCacheDirectory: cacheDir,
+        listDirectoryForTest: (_) =>
+            throw const FileSystemException('Directory listing denied'),
+      );
+      final h3 = await bootHarness(
+        overrideCacheManager: listErrCache,
+        expectVerifiedParentModeOnBoot: false,
+      );
+      addTearDown(h3.container.dispose);
+
+      expect(
+        listErrCache.lastPurgeResult!.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+      expect(listErrCache.lastPurgeResult!.isLocalCacheVerifiedEmpty, isFalse);
+      expect(
+        h3.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.authorizationUnverified),
+      );
+      expect(
+        h3.container.read(sessionContainmentProvider).allowsProtectedUi,
+        isFalse,
+      );
+    });
+
+    test('R47-01 (c): waitForPendingPurges exposes failure, synchronous epoch fencing survives cleanup errors, and slow/throwing ExportSharePort never blocks local deletion', () async {
+      var failDelete = false;
+      final toggleFailCache = ExportCacheManager(
+        baseCacheDirectory: cacheDir,
+        deleteEntityForTest: (entity) {
+          if (failDelete) {
+            throw const FileSystemException('Simulated busy lock');
+          }
+          entity.deleteSync(recursive: true);
+        },
+      );
+
+      final h = await bootHarness(overrideCacheManager: toggleFailCache);
+      addTearDown(h.container.dispose);
+
+      final tokenBeforeSwitch = h.controller.captureVerifiedExportScope()!;
+      final stagedPath = await toggleFailCache.allocateStagingFilePath(
+        opaqueExportId: 'stale_when_purge_fails',
+      );
+      File(stagedPath).writeAsStringSync('staging-bytes');
+
+      // Seed a ready file that will fail to delete during transition purge.
+      final stickyReady =
+          File(p.join(cacheDir.path, 'exports', 'ready', 'sticky.zip'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('sticky');
+
+      failDelete = true;
+      final epochBefore = toggleFailCache.latestInvalidatedEpoch;
+
+      // Trigger family switch while filesystem deletion fails:
+      await h.controller.switchActiveFamily(familyB);
+
+      // Synchronous epoch invalidation succeeded BEFORE/INDEPENDENT of disk failure!
+      expect(toggleFailCache.latestInvalidatedEpoch, greaterThan(epochBefore));
+      expect(h.controller.isExportScopeStillValid(tokenBeforeSwitch), isFalse);
+
+      // waitForPendingPurges() MUST report failedIncomplete (never falsely clean!).
+      final pendingRes = await toggleFailCache.waitForPendingPurges();
+      expect(pendingRes, isNotNull);
+      expect(
+        pendingRes!.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+      expect(pendingRes.isLocalCacheVerifiedEmpty, isFalse);
+      expect(stickyReady.existsSync(), isTrue);
+
+      // Stale worker cannot recreate ready/ even though cleanup failed!
+      final pub = await toggleFailCache.publishStagedFileAtomically(
+        stagingTmpPath: stagedPath,
+        readyFileName: 'should_not_publish.zip',
+        scopeToken: tokenBeforeSwitch,
+        isScopeStillValid: () => true,
+      );
+      expect(pub.status, equals(ExportCachePublishStatus.abortedScopeChanged));
+      expect(
+        File(
+          p.join(cacheDir.path, 'exports', 'ready', 'should_not_publish.zip'),
+        ).existsSync(),
+        isFalse,
+      );
+
+      // Also verify sign-out epoch advancement survives deletion failure:
+      final epochBeforeSignOut = toggleFailCache.latestInvalidatedEpoch;
+      h.authPort.signOut();
+      h.refreshAuthState();
+      h.controller.applyContainmentInvalidation(
+        targetStatus: ColdStartContainmentStatus.unauthenticated,
+        reason: 'r47_01_sign_out_during_delete_failure',
+      );
+      expect(
+        toggleFailCache.latestInvalidatedEpoch,
+        greaterThan(epochBeforeSignOut),
+      );
+      final signOutPurge = await toggleFailCache.waitForPendingPurges();
+      expect(
+        signOutPurge!.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+
+      // Re-auth cleanly and verify Child Mode entry + actor switch also preserve
+      // synchronous epoch invalidation even when disk deletion fails (`R47-01` #6):
+      failDelete = false;
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-a',
+          sessionGeneration: 'adult-a:2',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      await h.controller.rehydrate();
+      expect(stickyReady.existsSync(), isFalse);
+      await h.controller.submitInitialPinSetup('1234');
+
+      final sticky2 =
+          File(p.join(cacheDir.path, 'exports', 'ready', 'sticky_child.zip'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('sticky-2');
+      failDelete = true;
+      final epochBeforeChild = toggleFailCache.latestInvalidatedEpoch;
+      await h.controller.enterChildMode(childA);
+      expect(
+        toggleFailCache.latestInvalidatedEpoch,
+        greaterThan(epochBeforeChild),
+      );
+      final childModePurge = await toggleFailCache.waitForPendingPurges();
+      expect(
+        childModePurge!.status,
+        equals(ExportCachePurgeStatus.failedIncomplete),
+      );
+      expect(sticky2.existsSync(), isTrue);
+
+      // Actor switch (adult-a -> adult-b) while purge still fails: epoch advances
+      // synchronously & controller stays fail-closed until fault clears!
+      final epochBeforeActorSwitch = toggleFailCache.latestInvalidatedEpoch;
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-b',
+          sessionGeneration: 'adult-b:1',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      await h.controller.rehydrate();
+      expect(
+        toggleFailCache.latestInvalidatedEpoch,
+        greaterThan(epochBeforeActorSwitch),
+      );
+      expect(
+        h.container.read(sessionContainmentProvider).status,
+        equals(ColdStartContainmentStatus.authorizationUnverified),
+      );
+      expect(
+        h.container.read(sessionContainmentProvider).allowsProtectedUi,
+        isFalse,
+      );
+
+      // Clear deletion fault and retry via rehydrate(): verifiedClean!
+      failDelete = false;
+      h.authPort.setContext(
+        ValidatedActorContext(
+          userId: 'adult-a',
+          sessionGeneration: 'adult-a:3',
+          observedAt: nowUtc,
+          role: 'owner',
+        ),
+      );
+      h.refreshAuthState();
+      await h.controller.rehydrate();
+      expect(sticky2.existsSync(), isFalse);
+      expect(
+        toggleFailCache.lastPurgeResult!.status,
+        equals(ExportCachePurgeStatus.verifiedClean),
+      );
+
+      // Slow/hung ExportSharePort MUST NOT leave local ready/ or staging/ files behind!
+      final hungShareCompleter = Completer<void>();
+      final hungSharePort = _RecordingExportSharePort(
+        onRevoke: () => hungShareCompleter.future,
+      );
+      final staleShareReady =
+          File(p.join(cacheDir.path, 'exports', 'ready', 'hung_share.zip'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('stale-ready');
+      final staleShareTmp =
+          File(p.join(cacheDir.path, 'exports', 'staging', 'hung_share.tmp'))
+            ..parent.createSync(recursive: true)
+            ..writeAsStringSync('stale-tmp');
+
+      final boundedCache = ExportCacheManager(
+        baseCacheDirectory: cacheDir,
+        sharePort: hungSharePort,
+        shareRevokeTimeout: const Duration(milliseconds: 40),
+      );
+      final hungRes = await boundedCache.purgeExportsAndRevokeGrants(
+        reason: 'test_hung_share_port',
+      );
+      expect(staleShareReady.existsSync(), isFalse);
+      expect(staleShareTmp.existsSync(), isFalse);
+      expect(
+        hungRes.status,
+        equals(ExportCachePurgeStatus.localCacheCleanShareRevokeDegraded),
+      );
+      expect(hungRes.isLocalCacheVerifiedEmpty, isTrue);
+      expect(hungRes.shareRevocationSucceeded, isFalse);
+      expect(hungRes.isFullyClean, isFalse);
+
+      // Throwing ExportSharePort also deletes local files cleanly & reports degraded share!
+      staleShareReady.writeAsStringSync('stale-2');
+      final throwingCache = ExportCacheManager(
+        baseCacheDirectory: cacheDir,
+        sharePort: _RecordingExportSharePort(
+          onRevoke: () async => throw StateError('MethodChannel crashed'),
+        ),
+      );
+      final throwRes = await throwingCache.purgeExportsAndRevokeGrants(
+        reason: 'test_throwing_share_port',
+      );
+      expect(staleShareReady.existsSync(), isFalse);
+      expect(
+        throwRes.status,
+        equals(ExportCachePurgeStatus.localCacheCleanShareRevokeDegraded),
+      );
+      expect(throwRes.isLocalCacheVerifiedEmpty, isTrue);
+      expect(throwRes.shareRevocationSucceeded, isFalse);
+    });
+
+    test('R47-02: strict PendingRewardCommandStore rejects unscoped calls and real SQLite AppDatabase isolates Family A across inspection & export with zero mutations', () async {
+      final strictCommandStore = _MobileStrictFamilyScopedCommandStore(db);
+      final h = await bootHarness(overrideCommandStore: strictCommandStore);
+      addTearDown(h.container.dispose);
+
+      PendingRewardCommand mkCmd({
+        required String id,
+        required String familyId,
+        String childId = 'child-a',
+        String? actorUserId = 'adult-a',
+        CommandDispatchState dispatchState =
+            CommandDispatchState.neverDispatched,
+        CommandRecoveryState recoveryState = CommandRecoveryState.active,
+      }) {
+        return PendingRewardCommand(
+          commandId: id,
+          operation: RewardCommandOperation.redeemReward,
+          familyId: familyId,
+          childId: childId,
+          rewardId: 'rew-$id',
+          createdAt: nowUtc,
+          actorUserId: actorUserId,
+          actorRole: actorUserId == null ? null : 'owner',
+          dispatchState: dispatchState,
+          recoveryState: recoveryState,
+        );
+      }
+
+      // Seed real SQLite with 4 Family A variants + 1 Family B + 1 empty-family row.
+      await db.savePendingCommand(mkCmd(id: 'cmd-a-active', familyId: 'fam-a'));
+      await db.savePendingCommand(
+        mkCmd(
+          id: 'cmd-a-quarantined',
+          familyId: 'fam-a',
+          recoveryState: CommandRecoveryState.quarantinedUnknownOutcome,
+        ),
+      );
+      await db.savePendingCommand(
+        mkCmd(
+          id: 'cmd-a-legacy-unbound',
+          familyId: 'fam-a',
+          actorUserId: null,
+          dispatchState: CommandDispatchState.unknownLegacy,
+        ),
+      );
+      await db.savePendingCommand(
+        mkCmd(
+          id: 'cmd-a-archived-child',
+          familyId: 'fam-a',
+          childId: 'child-archived-77',
+        ),
+      );
+      await db.savePendingCommand(
+        mkCmd(id: 'cmd-b-foreign', familyId: 'fam-b'),
+      );
+      await db.savePendingCommand(mkCmd(id: 'cmd-empty-corrupt', familyId: ''));
+
+      // Direct production SQLite adapter verification: WHERE family_id = 'fam-a'.
+      final directSqlFamA = await db.listPendingCommands(familyId: 'fam-a');
+      expect(
+        directSqlFamA.map((c) => c.commandId).toSet(),
+        equals({
+          'cmd-a-active',
+          'cmd-a-quarantined',
+          'cmd-a-legacy-unbound',
+          'cmd-a-archived-child',
+        }),
+      );
+
+      // Strict double throws StateError on unscoped call.
+      expect(() => strictCommandStore.listPendingCommands(), throwsStateError);
+      strictCommandStore.recordedListFamilyIds.clear();
+
+      // 1. Inspection passes verifiedFamilyId ('fam-a'), never null!
+      final snap = await h.inspectionService.inspectForVerifiedFamily(
+        verifiedFamilyId: 'fam-a',
+        verifiedActorUserId: 'adult-a',
+        activeChildNamesById: {childA.id.value: childA.displayName},
+      );
+      expect(strictCommandStore.recordedListFamilyIds, equals(['fam-a']));
+      expect(
+        snap.commands.map((c) => c.command.commandId).toSet(),
+        equals({
+          'cmd-a-active',
+          'cmd-a-quarantined',
+          'cmd-a-legacy-unbound',
+          'cmd-a-archived-child',
+        }),
+      );
+      expect(
+        snap.commands
+            .firstWhere((c) => c.command.commandId == 'cmd-a-archived-child')
+            .isArchivedChild,
+        isTrue,
+      );
+
+      // 2. Export service passes verifiedFamilyId ('fam-a'), never null!
+      final exportRes = await h.exportService.exportUnsyncedWork();
+      expect(exportRes.status, equals(ExportOutcomeStatus.ready));
+      expect(
+        strictCommandStore.recordedListFamilyIds,
+        equals(['fam-a', 'fam-a']),
+      );
+      expect(exportRes.commandCount, equals(4));
+
+      // Verify ZIP integrity & commands payload contains ONLY the 4 Family A commands!
+      ZipStoreArchiveVerifier.verifyFile(exportRes.filePath!);
+      final cmdBytes = ZipStoreArchiveVerifier.readEntryBytes(
+        exportRes.filePath!,
+        'records/pending_reward_commands.json',
+      );
+      final cmdJson = jsonDecode(utf8.decode(cmdBytes)) as Map<String, dynamic>;
+      final exportedIds = (cmdJson['records'] as List<dynamic>)
+          .map((e) => (e as Map<String, dynamic>)['command_id'] as String)
+          .toSet();
+      expect(
+        exportedIds,
+        equals({
+          'cmd-a-active',
+          'cmd-a-quarantined',
+          'cmd-a-legacy-unbound',
+          'cmd-a-archived-child',
+        }),
+      );
+
+      // Read-only guarantee: 0 store writes, all 6 raw SQLite rows unchanged, 0 RPCs!
+      expect(strictCommandStore.writeMethodCallCount, equals(0));
+      expect((await db.listPendingCommands()).length, equals(6));
+      expect(h.familyRepo.exportRpcCallCount, equals(0));
+    });
   });
+}
+
+/// Strict test double enforcing `R47-02` (`C1-I02`) against real SQLite [AppDatabase].
+final class _MobileStrictFamilyScopedCommandStore
+    implements PendingRewardCommandStore {
+  _MobileStrictFamilyScopedCommandStore(this._delegate);
+
+  final PendingRewardCommandStore _delegate;
+  final List<String?> recordedListFamilyIds = <String?>[];
+  int writeMethodCallCount = 0;
+
+  @override
+  Future<List<PendingRewardCommand>> listPendingCommands({
+    String? familyId,
+    String? childId,
+    CommandRecoveryState? recoveryState,
+    CommandDispatchState? dispatchState,
+  }) async {
+    if (familyId == null || familyId.trim().isEmpty) {
+      throw StateError(
+        'R47-02 violation: listPendingCommands invoked without a non-empty familyId.',
+      );
+    }
+    recordedListFamilyIds.add(familyId);
+    return _delegate.listPendingCommands(
+      familyId: familyId,
+      childId: childId,
+      recoveryState: recoveryState,
+      dispatchState: dispatchState,
+    );
+  }
+
+  @override
+  Future<PendingRewardCommand?> getPendingCommand(String commandId) =>
+      _delegate.getPendingCommand(commandId);
+
+  @override
+  Future<PendingRewardCommand?> findPendingSpinCommand({
+    required String familyId,
+    required String childId,
+    CommandRecoveryState? recoveryState = CommandRecoveryState.active,
+    String? actorUserId,
+  }) => _delegate.findPendingSpinCommand(
+    familyId: familyId,
+    childId: childId,
+    recoveryState: recoveryState,
+    actorUserId: actorUserId,
+  );
+
+  @override
+  Future<PendingRewardCommand?> findPendingRedeemCommand({
+    required String familyId,
+    required String childId,
+    required String rewardId,
+    CommandRecoveryState? recoveryState = CommandRecoveryState.active,
+    String? actorUserId,
+  }) => _delegate.findPendingRedeemCommand(
+    familyId: familyId,
+    childId: childId,
+    rewardId: rewardId,
+    recoveryState: recoveryState,
+    actorUserId: actorUserId,
+  );
+
+  @override
+  Future<PendingRewardCommand?> findPendingRedemptionCommand({
+    required RewardCommandOperation operation,
+    required String redemptionId,
+    CommandRecoveryState? recoveryState = CommandRecoveryState.active,
+    String? actorUserId,
+  }) => _delegate.findPendingRedemptionCommand(
+    operation: operation,
+    redemptionId: redemptionId,
+    recoveryState: recoveryState,
+    actorUserId: actorUserId,
+  );
+
+  @override
+  Future<List<PendingRewardCommand>> listClaimableCommands({
+    required String actorUserId,
+    required int limit,
+    DateTime? now,
+    String? familyId,
+  }) => _delegate.listClaimableCommands(
+    actorUserId: actorUserId,
+    limit: limit,
+    now: now,
+    familyId: familyId,
+  );
+
+  @override
+  Future<List<PendingRewardCommand>> listMismatchedActiveCommands({
+    required String familyId,
+    required String authenticatedActorId,
+    required int limit,
+    DateTime? now,
+  }) => _delegate.listMismatchedActiveCommands(
+    familyId: familyId,
+    authenticatedActorId: authenticatedActorId,
+    limit: limit,
+    now: now,
+  );
+
+  @override
+  Future<List<PendingRewardCommand>> listPausedOriginalActorCommands({
+    required String familyId,
+    required String authenticatedActorId,
+    required int limit,
+    DateTime? now,
+  }) => _delegate.listPausedOriginalActorCommands(
+    familyId: familyId,
+    authenticatedActorId: authenticatedActorId,
+    limit: limit,
+    now: now,
+  );
+
+  @override
+  Future<RegisterFreshCommandResult> registerFreshCommand({
+    required PendingRewardCommand command,
+    DateTime? now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.registerFreshCommand(command: command, now: now);
+  }
+
+  @override
+  Future<void> savePendingCommand(
+    PendingRewardCommand command, {
+    DateTime? now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.savePendingCommand(command, now: now);
+  }
+
+  @override
+  Future<void> deletePendingCommand(String commandId) {
+    writeMethodCallCount++;
+    return _delegate.deletePendingCommand(commandId);
+  }
+
+  @override
+  Future<String?> acquireClaim({
+    required String commandId,
+    required String actorUserId,
+    required Duration leaseDuration,
+    DateTime? now,
+    String? overrideLeaseToken,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.acquireClaim(
+      commandId: commandId,
+      actorUserId: actorUserId,
+      leaseDuration: leaseDuration,
+      now: now,
+      overrideLeaseToken: overrideLeaseToken,
+    );
+  }
+
+  @override
+  Future<bool> releaseClaim({
+    required String commandId,
+    required String leaseToken,
+    required DateTime nextAttemptAt,
+    String? lastErrorMessage,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.releaseClaim(
+      commandId: commandId,
+      leaseToken: leaseToken,
+      nextAttemptAt: nextAttemptAt,
+      lastErrorMessage: lastErrorMessage,
+    );
+  }
+
+  @override
+  Future<bool> markPossiblyDispatched({
+    required String commandId,
+    required String leaseToken,
+    required String authenticatedActorId,
+    required DateTime now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.markPossiblyDispatched(
+      commandId: commandId,
+      leaseToken: leaseToken,
+      authenticatedActorId: authenticatedActorId,
+      now: now,
+    );
+  }
+
+  @override
+  Future<bool> completeCommand({
+    required String commandId,
+    required String leaseToken,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.completeCommand(
+      commandId: commandId,
+      leaseToken: leaseToken,
+    );
+  }
+
+  @override
+  Future<bool> transitionRecoveryState({
+    required String commandId,
+    required String leaseToken,
+    required CommandRecoveryState newState,
+    String? lastErrorMessage,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.transitionRecoveryState(
+      commandId: commandId,
+      leaseToken: leaseToken,
+      newState: newState,
+      lastErrorMessage: lastErrorMessage,
+    );
+  }
+
+  @override
+  Future<bool> pauseMismatchedActorCommand({
+    required String commandId,
+    required String familyId,
+    required String authenticatedActorId,
+    String? mismatchReason,
+    DateTime? now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.pauseMismatchedActorCommand(
+      commandId: commandId,
+      familyId: familyId,
+      authenticatedActorId: authenticatedActorId,
+      mismatchReason: mismatchReason,
+      now: now,
+    );
+  }
+
+  @override
+  Future<bool> resumeOriginalActorCommand({
+    required String commandId,
+    required String familyId,
+    required String authenticatedActorId,
+    DateTime? now,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.resumeOriginalActorCommand(
+      commandId: commandId,
+      familyId: familyId,
+      authenticatedActorId: authenticatedActorId,
+      now: now,
+    );
+  }
+
+  @override
+  Future<CommandAbandonmentOutcome> abandonCommandAtomically({
+    required String commandId,
+    required String verifiedFamilyId,
+    required String authenticatedActorId,
+    required PendingRewardCommand expectedCommand,
+    required int commitFenceEpoch,
+    required DateTime now,
+    bool Function()? preCommitGuard,
+    Future<void> Function()? onBeforePreCommitGuard,
+    Future<void> Function()? onAfterGuardBeforeCommit,
+  }) {
+    writeMethodCallCount++;
+    return _delegate.abandonCommandAtomically(
+      commandId: commandId,
+      verifiedFamilyId: verifiedFamilyId,
+      authenticatedActorId: authenticatedActorId,
+      expectedCommand: expectedCommand,
+      commitFenceEpoch: commitFenceEpoch,
+      now: now,
+      preCommitGuard: preCommitGuard,
+      onBeforePreCommitGuard: onBeforePreCommitGuard,
+      onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
+    );
+  }
 }

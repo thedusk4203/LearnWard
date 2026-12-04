@@ -26,6 +26,8 @@ import 'package:learnward_test_support/learnward_test_support.dart';
 import 'package:path/path.dart' as p;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'helpers/test_export_cache_override.dart';
+
 class _PresetFamilyNotifier extends ActiveFamilyNotifier {
   _PresetFamilyNotifier(this._preset);
   final Family? _preset;
@@ -932,6 +934,7 @@ void main() {
           await tester.pumpWidget(
             ProviderScope(
               overrides: [
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(db),
                 authSessionPortProvider.overrideWithValue(fakeAuth),
                 containmentAuthorizationVerifierProvider.overrideWithValue(
@@ -992,6 +995,7 @@ void main() {
           await tester.pumpWidget(
             ProviderScope(
               overrides: [
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(db),
                 authSessionPortProvider.overrideWithValue(
                   FakeAuthSessionPort(activeUserId: null),
@@ -1038,6 +1042,7 @@ void main() {
               ProviderScope(
                 key: UniqueKey(),
                 overrides: [
+                  createTestExportCacheManagerOverride(),
                   localMetadataStoreProvider.overrideWithValue(db),
                   authSessionPortProvider.overrideWithValue(
                     FakeAuthSessionPort(activeUserId: 'adult-a'),
@@ -1099,6 +1104,7 @@ void main() {
             ProviderScope(
               key: UniqueKey(),
               overrides: [
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(db),
                 authSessionPortProvider.overrideWithValue(
                   FakeAuthSessionPort(activeUserId: 'adult-b'),
@@ -1133,6 +1139,7 @@ void main() {
             ProviderScope(
               key: UniqueKey(),
               overrides: [
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(db),
                 authSessionPortProvider.overrideWithValue(
                   FakeAuthSessionPort(activeUserId: 'adult-a'),
@@ -1187,6 +1194,7 @@ void main() {
             ProviderScope(
               key: UniqueKey(),
               overrides: [
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(db),
                 authSessionPortProvider.overrideWithValue(
                   FakeAuthSessionPort(
@@ -1374,6 +1382,7 @@ void main() {
       final fakeAuth = FakeAuthSessionPort(activeUserId: null);
       final container = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(
@@ -1484,6 +1493,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(
                 InMemoryLocalMetadataStore(),
               ),
@@ -1569,6 +1579,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(
                 InMemoryLocalMetadataStore(),
               ),
@@ -1683,6 +1694,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(
                 InMemoryLocalMetadataStore(),
               ),
@@ -1767,6 +1779,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(
                 InMemoryLocalMetadataStore(),
               ),
@@ -1831,6 +1844,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               authSessionPortProvider.overrideWithValue(fakeAuth),
               containmentAuthorizationVerifierProvider.overrideWithValue(
@@ -1910,6 +1924,7 @@ void main() {
       );
       final c1 = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           authSessionPortProvider.overrideWithValue(validAuth),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
@@ -1933,6 +1948,7 @@ void main() {
       final unauth = FakeAuthSessionPort(activeUserId: null);
       final c2 = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           authSessionPortProvider.overrideWithValue(unauth),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
@@ -1962,6 +1978,7 @@ void main() {
       final c3 = ProviderContainer(
         overrides: [
           appClockProvider.overrideWithValue(() => nowUtc),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           authSessionPortProvider.overrideWithValue(expiredAuth),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
@@ -1983,6 +2000,7 @@ void main() {
       );
       final c4 = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           authSessionPortProvider.overrideWithValue(anonAuth),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
@@ -2003,6 +2021,7 @@ void main() {
       );
       final c5 = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           authSessionPortProvider.overrideWithValue(childRoleAuth),
           containmentAuthorizationVerifierProvider.overrideWithValue(verifier),
@@ -2039,6 +2058,7 @@ void main() {
 
       final container = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(
@@ -2152,6 +2172,7 @@ void main() {
 
       final container = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(
@@ -2244,6 +2265,7 @@ void main() {
 
       final container = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(interceptingStore),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(
@@ -2391,6 +2413,7 @@ void main() {
             ProviderScope(
               overrides: [
                 authSessionPortProvider.overrideWithValue(authPort),
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(store),
                 containmentAuthorizationVerifierProvider.overrideWithValue(
                   verifier,
@@ -2482,6 +2505,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           supabaseClientProvider.overrideWithValue(client),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(store),
           containmentAuthorizationVerifierProvider.overrideWithValue(
             FakeContainmentAuthorizationVerifier(
@@ -2619,6 +2643,7 @@ void main() {
       final port = InMemoryAuthSessionPort(activeUserId: 'adult-a');
       final container = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           authSessionPortProvider.overrideWithValue(port),
           containmentAuthorizationVerifierProvider.overrideWithValue(
@@ -2875,6 +2900,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               authSessionPortProvider.overrideWithValue(fakeAuth),
               containmentAuthorizationVerifierProvider.overrideWithValue(
@@ -2993,6 +3019,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(
                 InMemoryLocalMetadataStore(),
               ),
@@ -3111,6 +3138,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               authSessionPortProvider.overrideWithValue(fakeAuth),
               containmentAuthorizationVerifierProvider.overrideWithValue(
@@ -3310,6 +3338,7 @@ void main() {
 
       final container = ProviderContainer(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(db),
           authSessionPortProvider.overrideWithValue(fakeAuth),
           containmentAuthorizationVerifierProvider.overrideWithValue(
@@ -3747,6 +3776,7 @@ void main() {
           await tester.pumpWidget(
             ProviderScope(
               overrides: [
+                createTestExportCacheManagerOverride(),
                 localMetadataStoreProvider.overrideWithValue(
                   InMemoryLocalMetadataStore(),
                 ),

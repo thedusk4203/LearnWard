@@ -656,12 +656,20 @@ final class UnsyncedWorkExportService {
       );
     }
 
-    // Strict single-household read-only queries (`C1-I02`, `C1-I05`).
-    final verifiedFamilyId = token.verifiedFamilyId;
+    // Strict single-household read-only queries (`C1-I02`, `C1-I05`, `R47-02`).
+    final verifiedFamilyId = token.verifiedFamilyId.trim();
+    if (verifiedFamilyId.isEmpty) {
+      return const ExportBundleResult(
+        status: ExportOutcomeStatus.blockedFamilyMismatch,
+        reason: 'Verified family ID is empty.',
+      );
+    }
     final rawDrafts = await draftStore.listLocalDraftsForFamily(
       familyId: verifiedFamilyId,
     );
-    final rawCommands = await commandStore.listPendingCommands();
+    final rawCommands = await commandStore.listPendingCommands(
+      familyId: verifiedFamilyId,
+    );
 
     // Checkpoint 2: Revalidate ExportScopeToken after SQLite reads.
     if (!arbiterPort.isExportScopeStillValid(token)) {

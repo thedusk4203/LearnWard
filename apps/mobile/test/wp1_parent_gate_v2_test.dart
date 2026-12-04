@@ -20,6 +20,8 @@ import 'package:learnward_domain/learnward_domain.dart';
 import 'package:learnward_test_support/learnward_test_support.dart';
 import 'package:path/path.dart' as p;
 
+import 'helpers/test_export_cache_override.dart';
+
 ParentGateOperationFence _testFence({
   String actorUserId = 'actor-a',
   String familyId = 'fam-a',
@@ -147,7 +149,10 @@ void main() {
         () async {
           final store = InMemoryLocalMetadataStore();
           final container = ProviderContainer(
-            overrides: [localMetadataStoreProvider.overrideWithValue(store)],
+            overrides: [
+              createTestExportCacheManagerOverride(),
+              localMetadataStoreProvider.overrideWithValue(store),
+            ],
           );
           addTearDown(container.dispose);
 
@@ -198,7 +203,10 @@ void main() {
 
           await tester.pumpWidget(
             ProviderScope(
-              overrides: [localMetadataStoreProvider.overrideWithValue(store)],
+              overrides: [
+                createTestExportCacheManagerOverride(),
+                localMetadataStoreProvider.overrideWithValue(store),
+              ],
               child: Consumer(
                 builder: (context, ref, _) => MaterialApp(
                   home: Builder(
@@ -892,6 +900,7 @@ void main() {
           ProviderScope(
             key: UniqueKey(),
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
             ],
@@ -932,6 +941,7 @@ void main() {
           ProviderScope(
             key: UniqueKey(),
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
             ],
@@ -1933,6 +1943,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
             ],
@@ -2187,6 +2198,7 @@ void main() {
           ProviderScope(
             key: UniqueKey(),
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
             ],
@@ -2226,6 +2238,7 @@ void main() {
           ProviderScope(
             key: UniqueKey(),
             overrides: [
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
             ],
@@ -2276,6 +2289,7 @@ void main() {
               authSessionPortProvider.overrideWithValue(
                 FakeAuthSessionPort(activeUserId: actorId),
               ),
+              createTestExportCacheManagerOverride(),
               localMetadataStoreProvider.overrideWithValue(store),
               parentGateServiceProvider.overrideWithValue(gateService),
               familyRepositoryProvider.overrideWithValue(

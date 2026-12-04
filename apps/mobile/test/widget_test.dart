@@ -7,6 +7,8 @@ import 'package:learnward/features/shared_device/domain/parent_gate_service.dart
 import 'package:learnward_domain/learnward_domain.dart';
 import 'package:learnward_test_support/learnward_test_support.dart';
 
+import 'helpers/test_export_cache_override.dart';
+
 class _PresetFamilyNotifier extends ActiveFamilyNotifier {
   _PresetFamilyNotifier(this._preset);
   final Family? _preset;
@@ -26,6 +28,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(fakeStore),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(fakeStore, runInIsolate: false),
@@ -98,6 +101,7 @@ void main() {
           authSessionPortProvider.overrideWithValue(
             FakeAuthSessionPort(activeUserId: 'user-1'),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(fakeStore),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(fakeStore, runInIsolate: false),
@@ -177,6 +181,7 @@ void main() {
           authSessionPortProvider.overrideWithValue(
             FakeAuthSessionPort(activeUserId: 'user-1'),
           ),
+          createTestExportCacheManagerOverride(),
           localMetadataStoreProvider.overrideWithValue(fakeStore),
           parentGateServiceProvider.overrideWithValue(
             ParentGateService(fakeStore, runInIsolate: false),

@@ -9,6 +9,7 @@ import 'package:learnward_domain/learnward_domain.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../features/family/presentation/create_family_screen.dart';
+import '../../features/recovery/services/export_cache_manager.dart';
 import '../../features/shared_device/domain/parent_gate_service.dart';
 import '../../features/shared_device/presentation/parent_gate_dialog.dart';
 import '../routing/app_routes.dart';
@@ -3344,19 +3345,44 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
       );
     }
 
-    // Cold-start export cache purge barrier (`C1-I19`, `C1-33`, `R44-03`):
-    // deletes ALL stale `cacheDir/exports/{staging,ready}` artifacts while
-    // still in `Hydrating` BEFORE exposing any protected UI.
-    if (!_coldStartExportCachePurged) {
+    // Cold-start export cache purge barrier (`C1-I19`, `C1-33`, `R44-03`, `R47-01`):
+    // deletes and post-verifies ALL stale `cacheDir/exports/{staging,ready}`
+    // artifacts while still in `Hydrating` BEFORE exposing any protected UI.
+    // Fails closed if the purge cannot prove local cache emptiness.
+    final cacheManager = ref.read(exportCacheManagerProvider);
+    if (!_coldStartExportCachePurged ||
+        cacheManager.hasUnverifiedPurgeFailure) {
+      ExportCachePurgeResult purgeResult;
       try {
-        await ref
-            .read(exportCacheManagerProvider)
-            .purgeExportCacheOnColdStart();
-      } catch (_) {
-        // Fail-safe: never stall cold-start containment resolution on cache I/O.
+        purgeResult = await cacheManager.purgeExportCacheOnColdStart();
+      } catch (e) {
+        purgeResult = ExportCachePurgeResult(
+          status: ExportCachePurgeStatus.failedIncomplete,
+          reason: 'cold_start_hydrating_purge',
+          errorSummary: 'Unexpected cold-start purge exception: $e',
+        );
+      }
+      if (!ref.mounted || _rehydrateNeedsRerun) return;
+      if (!purgeResult.isLocalCacheVerifiedEmpty) {
+        _coldStartExportCachePurged = false;
+        _exportCacheEpoch++;
+        cacheManager.advanceInvalidatedEpoch(_exportCacheEpoch);
+        _restoredFromPersistedBootstrap = false;
+        ref.read(activeFamilyProvider.notifier).selectFamily(null);
+        ref.read(activeChildModeProvider.notifier).restoreVerifiedChild(null);
+        state = ColdStartContainmentState(
+          status: ColdStartContainmentStatus.authorizationUnverified,
+          verificationOutcome: SessionAuthorizationUnverified(
+            reason: purgeResult.errorSummary ?? 'Unable to verify removal of temporary export files on this device.',
+            diagnosticCode: 'export_cache_purge_failed',
+          ),
+          sessionScopeEpoch: _sessionScopeEpoch,
+          diagnosticReason:
+              'cold_start_export_cache_purge_failed:${purgeResult.status.name}',
+        );
+        return;
       }
       _coldStartExportCachePurged = true;
-      if (!ref.mounted || _rehydrateNeedsRerun) return;
     }
 
     final store = ref.read(localMetadataStoreProvider);
@@ -3762,6 +3788,9 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
     final nextEpoch = _exportCacheEpoch;
     if (!ref.mounted) return;
     try {
+      // Advances `_latestInvalidatedEpoch` synchronously BEFORE any async
+      // filesystem cleanup, preserving anti-recreation fencing even if disk
+      // deletion subsequently fails (`R47-01` #6).
       ref
           .read(exportCacheManagerProvider)
           .onScopeInvalidated(newEpoch: nextEpoch, reason: reason);
@@ -3813,6 +3842,7 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
   ExportScopeToken? captureVerifiedExportScope() {
     if (!ref.mounted ||
         _isFailClosedMasked ||
+        !_coldStartExportCachePurged ||
         state.status != ColdStartContainmentStatus.verifiedParentMode) {
       return null;
     }
@@ -3838,6 +3868,9 @@ class SessionLifecycleController extends Notifier<ColdStartContainmentState>
 
   @override
   bool isExportScopeStillValid(ExportScopeToken token) {
+    if (!_coldStartExportCachePurged) {
+      return false;
+    }
     if (!_isManualAbandonmentFenceValid(
       capturedEpoch: token.containmentEpoch,
       capturedScopeEpoch: token.sessionScopeEpoch,
@@ -4707,6 +4740,18 @@ class _ColdStartRestrictedShellState extends State<ColdStartRestrictedShell> {
                     icon: Icons.mark_email_unread_outlined,
                     title: 'Pending Family Invitation',
                     message: 'Your family invitation is not active yet. Retry verification once it has been activated, or sign out to switch accounts.',
+                  )
+                : (widget.containmentState.verificationOutcome
+                          is SessionAuthorizationUnverified &&
+                      (widget.containmentState.verificationOutcome!
+                                  as SessionAuthorizationUnverified)
+                              .diagnosticCode ==
+                          'export_cache_purge_failed')
+                ? (
+                    key: const Key('cold_start_authorization_unverified_shell'),
+                    icon: Icons.security_outlined,
+                    title: 'Export Cleanup Required',
+                    message: 'Unable to verify cleanup of temporary export files on this device. Retry cleanup before accessing family data, or sign out.',
                   )
                 : (
                     key: const Key('cold_start_authorization_unverified_shell'),

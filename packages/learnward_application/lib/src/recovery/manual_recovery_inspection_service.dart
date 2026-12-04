@@ -52,7 +52,9 @@ final class ManualRecoveryInspectionService {
     final rawDrafts = await draftStore.listLocalDraftsForFamily(
       familyId: trimmedFamilyId,
     );
-    final rawCommands = await commandStore.listPendingCommands();
+    final rawCommands = await commandStore.listPendingCommands(
+      familyId: trimmedFamilyId,
+    );
 
     final familyDrafts =
         rawDrafts
