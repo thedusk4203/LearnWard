@@ -223,8 +223,6 @@ void main() {
         modifiedAtUtc: DateTime.utc(2026, 12, 1, 10, 0),
       );
 
-      final rssBefore = ProcessInfo.currentRss;
-      var peakRssBytes = rssBefore;
       var maxChunkBytesWritten = 0;
       var chunkCallbacks = 0;
       final readRaf = sourceFile.openSync(mode: FileMode.read);
@@ -241,7 +239,6 @@ void main() {
               prevBytesForFile = cumulativeBytes;
               chunkCallbacks++;
               maxChunkBytesWritten = math.max(maxChunkBytesWritten, chunkDelta);
-              peakRssBytes = math.max(peakRssBytes, ProcessInfo.currentRss);
             },
           );
         }
@@ -263,12 +260,96 @@ void main() {
       final verified = ZipStoreArchiveVerifier.verifyFile(zipPath);
       expect(verified.entries.length, equals(6));
       expect(verified.totalUncompressedBytes, equals(6 * fileSize));
-      final rssAfter = ProcessInfo.currentRss;
-      peakRssBytes = math.max(peakRssBytes, rssAfter);
-      // Mid-stream peak & post-stream working-set delta during streaming 24 MiB
-      // stays well below 16 MiB!
-      expect(peakRssBytes - rssBefore, lessThan(16 * 1024 * 1024));
-      expect(rssAfter - rssBefore, lessThan(16 * 1024 * 1024));
+
+      // Isolated single-process Dart RSS measurement (avoids shared-VM cross-isolate
+      // RSS noise when `dart test` runs multiple suites concurrently in one VM):
+      final packageConfigPath = _resolvePackageConfigPath();
+      final probeScript = File('${tempDir.path}/rss_probe.dart')
+        ..writeAsStringSync('''
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'package:learnward_application/learnward_application.dart';
+
+void main(List<String> args) {
+  final srcPath = args[0];
+  final outZipPath = args[1];
+  final warmSrc = File(args[2]);
+  final warmZip = File(args[3]);
+  const fileSize = 4 * 1024 * 1024;
+
+  // Warm up JIT compilation before measuring working-set delta.
+  final warmBlk = Uint8List(64 * 1024);
+  warmSrc.writeAsBytesSync(warmBlk);
+  final warmWriter = ZipStoreBundleWriter.create(outputPath: warmZip.path);
+  final warmRaf = warmSrc.openSync(mode: FileMode.read);
+  try {
+    warmWriter.addStreamedFileEntry(
+      entryPath: 'warm.bin',
+      sourceRaf: warmRaf,
+      expectedByteLength: warmBlk.length,
+    );
+    warmWriter.finalize();
+  } finally {
+    warmRaf.closeSync();
+  }
+  ZipStoreArchiveVerifier.verifyFile(warmZip.path);
+
+  final rssBefore = ProcessInfo.currentRss;
+  var peakRss = rssBefore;
+  final writer = ZipStoreBundleWriter.create(outputPath: outZipPath);
+  final readRaf = File(srcPath).openSync(mode: FileMode.read);
+  try {
+    for (var i = 1; i <= 6; i++) {
+      writer.addStreamedFileEntry(
+        entryPath: 'evidence/item_000\$i/canonical.jpg',
+        sourceRaf: readRaf,
+        expectedByteLength: fileSize,
+        onChunkWrittenForTest: (_) {
+          peakRss = math.max(peakRss, ProcessInfo.currentRss);
+        },
+      );
+    }
+    writer.finalize();
+  } finally {
+    readRaf.closeSync();
+  }
+  ZipStoreArchiveVerifier.verifyFile(outZipPath);
+  final rssAfter = ProcessInfo.currentRss;
+  peakRss = math.max(peakRss, rssAfter);
+  print('PEAK_DELTA=\${peakRss - rssBefore} AFTER_DELTA=\${rssAfter - rssBefore}');
+}
+''');
+      final probeRun = Process.runSync(_resolveDartExecutable(), [
+        '--packages=$packageConfigPath',
+        probeScript.path,
+        sourceFile.path,
+        '${tempDir.path}/isolated_24mb.zip',
+        '${tempDir.path}/probe_warm.bin',
+        '${tempDir.path}/probe_warm.zip',
+      ]);
+      expect(
+        probeRun.exitCode,
+        equals(0),
+        reason: 'Isolated RSS probe failed: ${probeRun.stderr}',
+      );
+      final probeOut = (probeRun.stdout as String).trim();
+      final peakMatch = RegExp(r'PEAK_DELTA=(-?\d+)').firstMatch(probeOut);
+      final afterMatch = RegExp(r'AFTER_DELTA=(-?\d+)').firstMatch(probeOut);
+      expect(
+        peakMatch,
+        isNotNull,
+        reason: 'Unexpected probe stdout: $probeOut',
+      );
+      expect(
+        afterMatch,
+        isNotNull,
+        reason: 'Unexpected probe stdout: $probeOut',
+      );
+      final peakDelta = int.parse(peakMatch!.group(1)!);
+      final afterDelta = int.parse(afterMatch!.group(1)!);
+      expect(peakDelta, lessThan(16 * 1024 * 1024));
+      expect(afterDelta, lessThan(16 * 1024 * 1024));
 
       // Independent third-party PKZIP reader check (Python standard library zipfile)
       // when python3/python is available on host or CI runner.
@@ -945,6 +1026,39 @@ final class _StrictFamilyScopedCommandStore
       onAfterGuardBeforeCommit: onAfterGuardBeforeCommit,
     );
   }
+}
+
+String _resolvePackageConfigPath() {
+  final raw = Platform.packageConfig;
+  if (raw != null && raw.trim().isNotEmpty) {
+    if (raw.startsWith('file:')) {
+      final pathFromUri = Uri.parse(raw).toFilePath();
+      if (File(pathFromUri).existsSync()) return pathFromUri;
+    } else if (File(raw).existsSync()) {
+      return File(raw).absolute.path;
+    }
+  }
+  for (final candidate in [
+    '.dart_tool/package_config.json',
+    '../.dart_tool/package_config.json',
+    '../../.dart_tool/package_config.json',
+  ]) {
+    if (File(candidate).existsSync()) {
+      return File(candidate).absolute.path;
+    }
+  }
+  throw StateError(
+    'Unable to locate .dart_tool/package_config.json for isolated RSS probe.',
+  );
+}
+
+String _resolveDartExecutable() {
+  final exe = Platform.resolvedExecutable;
+  final name = exe.split(Platform.pathSeparator).last.toLowerCase();
+  if (name == 'dart' || name == 'dart.exe') {
+    return exe;
+  }
+  return Platform.isWindows ? 'dart.exe' : 'dart';
 }
 
 final class _NoMutationRecordingArbiterPort
