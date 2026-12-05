@@ -137,6 +137,9 @@ class RecoveryExportShareHandler(
     uriRevoker: (Uri) -> Unit = { uri ->
         appContext.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
     },
+    private val fileUriResolver: (Context, String, File) -> Uri = { ctx, authority, file ->
+        FileProvider.getUriForFile(ctx, authority, file)
+    },
 ) : MethodChannel.MethodCallHandler {
 
     companion object {
@@ -151,18 +154,71 @@ class RecoveryExportShareHandler(
     private var pendingShareRevoked: Boolean = false
     private var lastRevocationOutcome: RecoveryGrantRevocationResult? = null
 
-    fun attach(messenger: BinaryMessenger) {
-        detach()
-        val methodChannel = MethodChannel(messenger, CHANNEL_NAME)
-        methodChannel.setMethodCallHandler(this)
-        channel = methodChannel
+    internal fun hasAttachedActivity(): Boolean = synchronized(lock) {
+        val current = activity
+        current != null && !current.isFinishing && !current.isDestroyed
     }
 
+    internal fun hasActiveChannel(): Boolean = synchronized(lock) {
+        channel != null
+    }
+
+    internal fun trackedGrantCount(): Int = grantCoordinator.trackedCount()
+
+    /**
+     * Registers (or replaces) the `MethodChannel` binding without tearing down
+     * the live [Activity] reference (`R48-02`).
+     *
+     * - Initial `attach(messenger)` preserves the [Activity] supplied at
+     *   construction if it is still live.
+     * - Reattachment / engine replacement unregisters the prior channel and
+     *   revokes prior-engine active grants/pending callbacks while keeping the
+     *   live [Activity] (or binding [newActivity] if supplied).
+     * - Never binds or silently reuses a finishing or destroyed [Activity].
+     */
+    fun attach(messenger: BinaryMessenger, newActivity: Activity? = null) {
+        val previousChannel: MethodChannel?
+        synchronized(lock) {
+            previousChannel = channel
+            channel = null
+
+            val candidate = newActivity ?: activity
+            activity = if (candidate != null && !candidate.isFinishing && !candidate.isDestroyed) {
+                candidate
+            } else {
+                null
+            }
+        }
+
+        if (previousChannel != null) {
+            previousChannel.setMethodCallHandler(null)
+            revokeAllActiveGrantsInternal(failPendingAsScopeInvalidated = true)
+        }
+
+        val methodChannel = MethodChannel(messenger, CHANNEL_NAME)
+        methodChannel.setMethodCallHandler(this)
+        synchronized(lock) {
+            channel = methodChannel
+        }
+    }
+
+    /**
+     * Genuine lifecycle teardown (`cleanUpFlutterEngine` / `onDestroy`).
+     *
+     * Unregisters the `MethodChannel`, revokes tracked URI grants (retaining
+     * any failed URIs per `R48-01`), completes any pending share callback
+     * truthfully, and clears the [Activity] reference so no stale reference is
+     * retained.
+     */
     fun detach() {
-        channel?.setMethodCallHandler(null)
-        channel = null
+        val previousChannel: MethodChannel?
+        synchronized(lock) {
+            previousChannel = channel
+            channel = null
+            activity = null
+        }
+        previousChannel?.setMethodCallHandler(null)
         revokeAllActiveGrantsInternal(failPendingAsScopeInvalidated = true)
-        activity = null
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -175,7 +231,7 @@ class RecoveryExportShareHandler(
 
     @Suppress("DEPRECATION")
     private fun handleShareExportFile(call: MethodCall, result: MethodChannel.Result) {
-        val hostActivity = activity
+        val hostActivity = synchronized(lock) { activity }
         if (hostActivity == null || hostActivity.isFinishing || hostActivity.isDestroyed) {
             result.error("ACTIVITY_UNAVAILABLE", "No active Activity to present share chooser.", null)
             return
@@ -205,7 +261,7 @@ class RecoveryExportShareHandler(
 
         val authority = "${appContext.packageName}.recovery_export_provider"
         val contentUri: Uri = try {
-            FileProvider.getUriForFile(appContext, authority, validatedFile)
+            fileUriResolver(appContext, authority, validatedFile)
         } catch (_: IllegalArgumentException) {
             result.error(
                 "FILE_PROVIDER_REJECTED",

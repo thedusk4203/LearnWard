@@ -9,11 +9,12 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        recoveryExportShareHandler?.detach()
         val handler = RecoveryExportShareHandler(
             activity = this,
             appContext = applicationContext,
         )
-        handler.attach(flutterEngine.dartExecutor.binaryMessenger)
+        handler.attach(flutterEngine.dartExecutor.binaryMessenger, this)
         recoveryExportShareHandler = handler
     }
 
