@@ -14,6 +14,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -34,6 +35,19 @@ import java.nio.ByteBuffer
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RecoveryExportShareHandlerLifecycleTest {
+
+    @Before
+    fun clearFileProviderStaticCache() {
+        // AndroidX FileProvider caches PathStrategy per authority in a static map
+        // across Robolectric tests even though Robolectric rotates cacheDir per test.
+        // Clearing sCache ensures every test resolves against its own live cacheDir
+        // using the real AndroidManifest.xml and res/xml/recovery_export_paths.xml.
+        val cacheField = FileProvider::class.java.getDeclaredField("sCache")
+        cacheField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val cache = cacheField.get(null) as? MutableMap<*, *>
+        cache?.clear()
+    }
 
     private class RecordingBinaryMessenger : BinaryMessenger {
         val registeredHandlers = mutableMapOf<String, BinaryMessenger.BinaryMessageHandler?>()
