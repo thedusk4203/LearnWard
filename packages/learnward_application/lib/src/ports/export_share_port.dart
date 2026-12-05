@@ -32,6 +32,37 @@ final class ExportShareResult {
   String toString() => 'ExportShareResult(status: $status, reason: $reason)';
 }
 
+/// Logical screen coordinates (in logical pixels) used to anchor native
+/// share-sheet popovers on iPad (`UIActivityViewController.popoverPresentationController`).
+final class ExportShareOriginRect {
+  const ExportShareOriginRect({
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+  });
+
+  final double left;
+  final double top;
+  final double width;
+  final double height;
+
+  bool get isValidNonZero =>
+      left.isFinite &&
+      top.isFinite &&
+      width.isFinite &&
+      height.isFinite &&
+      width > 0 &&
+      height > 0;
+
+  Map<String, double> toChannelMap() => {
+    'x': left,
+    'y': top,
+    'width': width,
+    'height': height,
+  };
+}
+
 /// Abstract platform share port for `cacheDir/exports/ready/` files (`Q3`).
 abstract interface class ExportSharePort {
   /// Shares a verified file strictly located under `cacheDir/exports/ready/`.
@@ -39,6 +70,7 @@ abstract interface class ExportSharePort {
     required String filePath,
     required String mimeType,
     required String subject,
+    ExportShareOriginRect? sharePositionOrigin,
   });
 
   /// Immediately revokes any active platform URI grants (Android
@@ -47,8 +79,7 @@ abstract interface class ExportSharePort {
   Future<void> revokeActiveGrantsAndPurge();
 }
 
-/// Default portable WP2 no-op share port used until WP3 attaches the native
-/// Android/iOS `MethodChannel` implementation.
+/// Default portable no-op share port used in tests or unsupported platforms.
 final class NoopExportSharePort implements ExportSharePort {
   const NoopExportSharePort();
 
@@ -57,11 +88,11 @@ final class NoopExportSharePort implements ExportSharePort {
     required String filePath,
     required String mimeType,
     required String subject,
+    ExportShareOriginRect? sharePositionOrigin,
   }) async {
     return const ExportShareResult(
       status: ExportShareStatus.unsupported,
-      reason:
-          'Native platform share sheet is pending WP3 MethodChannel wiring.',
+      reason: 'Native platform share sheet is unavailable on this platform.',
     );
   }
 

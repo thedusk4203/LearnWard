@@ -17,6 +17,7 @@ import '../../features/foundation/presentation/foundation_screen.dart';
 import '../../features/learning/presentation/child_mastery_screen.dart';
 import '../../features/learning/presentation/learning_overview_screen.dart';
 import '../../features/learning/presentation/node_learning_detail_screen.dart';
+import '../../features/recovery/presentation/parent_recovery_screen.dart';
 import '../../features/rewards/presentation/child_redemption_history_screen.dart';
 import '../../features/rewards/presentation/child_store_screen.dart';
 import '../../features/rewards/presentation/child_wheel_screen.dart';
@@ -623,6 +624,24 @@ final routerProvider = Provider<GoRouter>((ref) {
             },
           );
         },
+      ),
+      GoRoute(
+        path: AppRoutes.parentRecovery,
+        name: AppRoutes.parentRecoveryName,
+        builder: (context, state) => Consumer(
+          builder: (context, widgetRef, _) {
+            final containment = widgetRef.watch(coldStartContainmentProvider);
+            if (containment.status !=
+                ColdStartContainmentStatus.verifiedParentMode) {
+              return const SizedBox.shrink();
+            }
+            return ParentRecoveryScreen(
+              key: ValueKey(
+                'parent_recovery_${_scopeKeyPrefix(containment, null)}',
+              ),
+            );
+          },
+        ),
       ),
     ],
   );

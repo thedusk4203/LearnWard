@@ -32,6 +32,8 @@ class _FamilyHomeScreenState extends ConsumerState<FamilyHomeScreen> {
   List<Assessment> _pendingAssessments = [];
   Map<String, ChildBalance> _childBalances = {};
   int _pendingRedemptionsCount = 0;
+  int _recoveryUnresolvedCount = 0;
+  int _recoveryQuarantinedCount = 0;
 
   @override
   void initState() {
@@ -128,11 +130,40 @@ class _FamilyHomeScreenState extends ConsumerState<FamilyHomeScreen> {
       }
       if (!isStillAuthorizedParentScope()) return;
 
+      // Read-only family-scoped recovery badge counts (`docs/27 §8.1`).
+      int recoveryUnresolvedCount = 0;
+      int recoveryQuarantinedCount = 0;
+      try {
+        final inspectionService = ref.read(
+          manualRecoveryInspectionServiceProvider,
+        );
+        final recoverySnapshot = await inspectionService
+            .inspectForVerifiedFamily(
+              verifiedFamilyId: currentActive.id.value,
+              verifiedActorUserId: capturedActorUserId ?? '',
+              activeChildNamesById: {
+                for (final c in children) c.id.value: c.displayName,
+              },
+            );
+        recoveryUnresolvedCount = recoverySnapshot.unresolvedCount;
+        recoveryQuarantinedCount = recoverySnapshot.quarantinedCount;
+      } catch (_) {}
+      if (!isStillAuthorizedParentScope()) return;
+      final liveVerifiedFamily = ref
+          .read(coldStartContainmentProvider)
+          .verifiedFamily;
+      if (liveVerifiedFamily != null &&
+          liveVerifiedFamily.id != currentActive.id) {
+        return;
+      }
+
       setState(() {
         _children = children;
         _pendingAssessments = pending;
         _childBalances = balances;
         _pendingRedemptionsCount = pendingRedemptionsCount;
+        _recoveryUnresolvedCount = recoveryUnresolvedCount;
+        _recoveryQuarantinedCount = recoveryQuarantinedCount;
       });
     } catch (e) {
       if (mounted) {
@@ -748,6 +779,122 @@ class _FamilyHomeScreenState extends ConsumerState<FamilyHomeScreen> {
                     ),
                   ),
                 ),
+
+              const SizedBox(height: AppSpacing.lg),
+
+              // Recovery & Export Entry Tile (strictly family-scoped, read-only badge)
+              Card(
+                key: const Key('parent_recovery_entry_card'),
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: BorderSide(color: theme.colorScheme.outlineVariant),
+                ),
+                child: Semantics(
+                  button: true,
+                  label: _recoveryUnresolvedCount > 0
+                      ? 'Recovery and Export, $_recoveryUnresolvedCount unresolved items'
+                            '${_recoveryQuarantinedCount > 0 ? ', $_recoveryQuarantinedCount quarantined' : ''}'
+                      : 'Recovery and Export, no unresolved items',
+                  hint: 'Inspect unsynced local work, export recovery bundles, or export family server data.',
+                  child: InkWell(
+                    key: const Key('parent_recovery_entry_button'),
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () async {
+                      await context.push(AppRoutes.parentRecovery);
+                      if (mounted) unawaited(_loadData());
+                    },
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 56),
+                      child: Padding(
+                        padding: const EdgeInsets.all(AppSpacing.md),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.restore_page_outlined,
+                              color: theme.colorScheme.primary,
+                            ),
+                            const SizedBox(width: AppSpacing.sm),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Recovery & Export',
+                                    style: theme.textTheme.titleMedium
+                                        ?.copyWith(fontWeight: FontWeight.bold),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    _recoveryUnresolvedCount > 0
+                                        ? '$_recoveryUnresolvedCount unresolved local item(s)'
+                                              '${_recoveryQuarantinedCount > 0 ? ' • $_recoveryQuarantinedCount quarantined' : ''}'
+                                        : 'Inspect unsynced local work & export family data',
+                                    style: theme.textTheme.bodySmall,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (_recoveryUnresolvedCount > 0) ...[
+                              const SizedBox(width: AppSpacing.xs),
+                              Container(
+                                key: const Key('parent_recovery_badge'),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: AppSpacing.sm,
+                                  vertical: AppSpacing.xs,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: _recoveryQuarantinedCount > 0
+                                      ? theme.colorScheme.tertiaryContainer
+                                      : theme.colorScheme.secondaryContainer,
+                                  borderRadius: BorderRadius.circular(
+                                    AppRadius.pill,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      _recoveryQuarantinedCount > 0
+                                          ? Icons.warning_amber_rounded
+                                          : Icons.pending_actions_outlined,
+                                      size: 14,
+                                      color: _recoveryQuarantinedCount > 0
+                                          ? theme
+                                                .colorScheme
+                                                .onTertiaryContainer
+                                          : theme
+                                                .colorScheme
+                                                .onSecondaryContainer,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '$_recoveryUnresolvedCount',
+                                      style: theme.textTheme.labelMedium
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.bold,
+                                            color: _recoveryQuarantinedCount > 0
+                                                ? theme
+                                                      .colorScheme
+                                                      .onTertiaryContainer
+                                                : theme
+                                                      .colorScheme
+                                                      .onSecondaryContainer,
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                            const SizedBox(width: AppSpacing.xs),
+                            const Icon(Icons.chevron_right),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ],
           ),
         ),

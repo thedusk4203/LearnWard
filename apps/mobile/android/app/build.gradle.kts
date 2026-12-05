@@ -37,6 +37,10 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 kotlin {
@@ -47,4 +51,20 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    // Ensure ASM supports both CI JDK 21 and local JDK 25 bytecode during Robolectric instrumentation.
+    testImplementation("org.ow2.asm:asm:9.9")
+    testImplementation("org.ow2.asm:asm-commons:9.9")
+    testImplementation("org.ow2.asm:asm-tree:9.9")
+    testImplementation("org.ow2.asm:asm-util:9.9")
+}
+
+// Flutter's copyFlutterAssetsDebug writes into mergeDebugAssets; declare the
+// task ordering explicitly for Gradle 9 when Robolectric packages Android resources.
+tasks.matching { it.name == "packageDebugUnitTestForUnitTest" }.configureEach {
+    dependsOn("copyFlutterAssetsDebug")
 }

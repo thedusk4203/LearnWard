@@ -160,6 +160,7 @@ final class _RecordingExportSharePort implements ExportSharePort {
     required String filePath,
     required String mimeType,
     required String subject,
+    ExportShareOriginRect? sharePositionOrigin,
   }) async {
     shareCallCount++;
     sharedPaths.add(filePath);
