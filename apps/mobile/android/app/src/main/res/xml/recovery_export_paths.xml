@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Strictly confined to cacheDir/exports/ready/ (docs/27 §5.2, §6.5, Q3, C1-I19). -->
+    <cache-path
+        name="recovery_exports"
+        path="exports/ready/" />
+</paths>

@@ -623,6 +623,7 @@ final class UnsyncedWorkExportService {
   /// immediately before invoking [ExportSharePort.shareExportFile].
   Future<ExportBundleResult> exportUnsyncedWork({
     bool invokeShareSheet = false,
+    ExportShareOriginRect? sharePositionOrigin,
     ExportBundleLimits? limitsOverride,
     Future<void> Function()? onAfterSqlReadBeforeIsolateForTest,
     Future<void> Function()? onBeforePublishForTest,
@@ -913,6 +914,7 @@ final class UnsyncedWorkExportService {
       filePath: readyPath,
       mimeType: 'application/zip',
       subject: 'LearnWard Local Recovery Bundle',
+      sharePositionOrigin: sharePositionOrigin,
     );
 
     if (!arbiterPort.isExportScopeStillValid(token)) {
@@ -959,6 +961,7 @@ final class UnsyncedWorkExportService {
   /// `C1-I04`, `C1-I05`, `C1-16`).
   Future<ServerFamilyExportResult> exportServerFamilyData({
     bool invokeShareSheet = false,
+    ExportShareOriginRect? sharePositionOrigin,
     Future<void> Function()? onAfterRpcBeforePublishForTest,
     Future<void> Function(String readyFilePath)?
     onAfterPublishBeforeShareForTest,
@@ -1204,6 +1207,7 @@ final class UnsyncedWorkExportService {
       filePath: readyPath,
       mimeType: 'application/json',
       subject: 'LearnWard Family Data Export (JSON)',
+      sharePositionOrigin: sharePositionOrigin,
     );
 
     if (!arbiterPort.isExportScopeStillValid(token)) {

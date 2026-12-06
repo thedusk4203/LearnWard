@@ -8,6 +8,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../features/assessments/presentation/evidence_picker_service.dart';
 import '../../features/assessments/services/local_evidence_file_store.dart';
 import '../../features/recovery/services/export_cache_manager.dart';
+import '../../features/recovery/services/method_channel_export_share_port.dart';
 import '../../features/recovery/services/unsynced_work_export_service.dart';
 import '../../features/shared_device/domain/parent_gate_service.dart';
 import 'app_config.dart';
@@ -705,10 +706,10 @@ final activeChildModeProvider =
 
 /// Portable platform share port for Slice 4C-1 exports (`Q3`, `C1-I19`).
 ///
-/// WP2 defaults to [NoopExportSharePort]; WP3 attaches the native Android
-/// `FileProvider` / iOS `UIActivityViewController` `MethodChannel` adapter.
+/// Wires [MethodChannelExportSharePort] to native Android `FileProvider` and
+/// iOS `UIActivityViewController` handlers (`com.learnward.app/recovery_export_share`).
 final exportSharePortProvider = Provider<ExportSharePort>((ref) {
-  return const NoopExportSharePort();
+  return MethodChannelExportSharePort();
 });
 
 /// Single authoritative export cache publication & purge manager (`C1-I08`,

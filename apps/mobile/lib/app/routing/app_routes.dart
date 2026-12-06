@@ -58,6 +58,9 @@ abstract final class AppRoutes {
   static const String parentWheelSettings = '/parent/wheel-settings';
   static const String parentWheelSettingsName = 'parentWheelSettings';
 
+  static const String parentRecovery = '/parent/recovery';
+  static const String parentRecoveryName = 'parentRecovery';
+
   static const String childMode = '/child';
   static const String childModeName = 'childMode';
 
